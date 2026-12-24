@@ -1,0 +1,26 @@
+# Android / Gradle build outputs & local env
+.gradle/
+app/build/
+build/
+local.properties
+*.apk
+*.aab
+
+# Decompiled / reverse-engineering scratch directories
+artifacts/
+analysis/
+tools/
+0b24335d25f638e40b115f3f4e8d1628/
+0b24335d25f638e40b115f3f4e8d1628.zip/
+0b24335d25f638e40b115f3f4e8d1628.zip
+*.jks
+*.keystore
+
+# iOS generated project, staged resources, and build outputs
+ios/Link06.xcodeproj/
+ios/Link06/Resources/hero3d/
+ios/Link06/Resources/Images/
+ios/build/
+dist/
+*.ipa
+.DS_Store

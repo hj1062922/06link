@@ -1,0 +1,66 @@
+name: Link06
+options:
+  bundleIdPrefix: dev.link06
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.0"
+
+targets:
+  Link06:
+    type: application
+    platform: iOS
+    sources:
+      - path: Link06
+        excludes:
+          - "Info.plist"
+          - "Resources/**"
+      - path: Link06/Resources/hero3d
+        type: folder
+        buildPhase: resources
+        optional: true
+      - path: Link06/Resources/Images
+        buildPhase: resources
+        optional: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.link06.carcontrol
+        PRODUCT_NAME: Link06
+        INFOPLIST_FILE: Link06/Info.plist
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
+
+  Link06Tests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Link06Tests
+    dependencies:
+      - target: Link06
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+
+schemes:
+  Link06:
+    build:
+      targets:
+        Link06: all
+        Link06Tests: [test]
+    test:
+      targets:
+        - Link06Tests

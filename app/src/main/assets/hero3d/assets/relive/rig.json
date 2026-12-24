@@ -1,0 +1,86 @@
+{
+  "rootName": "06",
+  "label": "领克06",
+  "aoAsset": 258530632,
+  "files": {
+    "manifest": "assets/relive/manifest.json",
+    "trims": "references/relive/Lynkco0625Relive.json",
+    "paints": "assets/relive/paints.json",
+    "paintShader": "references/relive/shaders/paint-shader.json",
+    "paintPresets": "references/relive/paint-presets.json",
+    "paintUniforms": "references/relive/shaders/paint-uniforms.js"
+  },
+  "trim": {
+    "hideRe": "^(F|B)Tires_gr|^EXT_gr",
+    "keep": "gr03",
+    "config": "gr03",
+    "wheels": ["gr01", "gr02", "gr03"]
+  },
+  "paint": {
+    "materialRe": "^Paint",
+    "doorPanelRe": "paint"
+  },
+  "finishes": {
+    "pianoRe": "^Piano0[1-6]_BK_EXT$",
+    "rimSilverRe": "^Rim_0[1-3]_WE$|^Chrome02_WE_EXT$",
+    "rimDarkRe": "^Rim_0[1-3]_BK$|^Rim04_BK_gr02gr03$",
+    "reflectionGlass": "Glass_WW",
+    "glassTint": {
+      "Glass_FL": 0.46,
+      "Glass_WW": 0.70,
+      "Glass_SR": 0.86
+    }
+  },
+  "doors": ["LFDoor", "RFDoor", "LBDoor", "RBDoor"],
+  "trunk": {
+    "part": "Trunk",
+    "hingeDown": 0.012,
+    "hingeIn": 0.04,
+    "angle": 68,
+    "ms": 1200
+  },
+  "roof": {
+    "part": "_SR.",
+    "liftShare": 0.22,
+    "lift": 0.025,
+    "slide": 0.30,
+    "ms": 1100
+  },
+  "windows": {
+    "glassRe": "^Glass_WW$",
+    "sceneGlassRe": "^(Glass_WW|Glass_FL)$",
+    "sceneUnits": 0.0085,
+    "sceneDrop": 0.38,
+    "sceneMs": 700
+  },
+  "lamps": {
+    "head": "FLight02",
+    "pick": "FLight01",
+    "tail": "BLight01",
+    "tailTrim": {
+      "material": "Chrome01_WE_Light",
+      "nodeRe": "^Trunk_"
+    },
+    "indicator": "BLight03",
+    "mirror": "Light_01",
+    "housing": ["Plastic01_BK_Light", "Piano01_BK_Light"],
+    "frontLens": "FLightGlass",
+    "rearLens": "BLightGlass",
+    "stopNode": "Trunk_EXT_2",
+    "pickNode": "EXT_17",
+    "headNode": "EXT_29",
+    "sceneLampRe": "^FLight0[12]$"
+  },
+  "mirrors": {
+    "doors": ["LFDoor", "RFDoor"],
+    "fold": 62,
+    "glow": [0.87, 0.96, 0.45],
+    "head": { "minX": 0.74, "maxHalfY": 0.1, "minY": 0.85 },
+    "foot": { "minX": 0.68, "minY": 0.85, "maxHalfY": 0.08 },
+    "reach": { "x": 0.77, "y": 0.85 }
+  },
+  "wheels": {
+    "parts": ["FTires", "BTires"],
+    "fixedRe": "^BrakeC"
+  }
+}

@@ -1,0 +1,242 @@
+{
+  "name": "Plastic01_RD_INT",
+  "type": "material",
+  "file": null,
+  "data": {
+    "ambient": [
+      1,
+      1,
+      1
+    ],
+    "ambientTint": true,
+    "aoMap": 258530627,
+    "aoMapChannel": "r",
+    "aoMapUv": 1,
+    "aoMapTiling": [
+      1,
+      1
+    ],
+    "aoMapOffset": [
+      0,
+      0
+    ],
+    "diffuse": [
+      1,
+      0,
+      0
+    ],
+    "diffuseMap": null,
+    "diffuseMapChannel": "rgb",
+    "diffuseMapUv": 1,
+    "diffuseMapTiling": [
+      1,
+      1
+    ],
+    "diffuseMapOffset": [
+      0,
+      0
+    ],
+    "specular": [
+      0.23,
+      0.23,
+      0.23
+    ],
+    "specularMap": null,
+    "specularMapChannel": "rgb",
+    "specularMapUv": 0,
+    "specularMapTiling": [
+      1,
+      1
+    ],
+    "specularMapOffset": [
+      0,
+      0
+    ],
+    "specularAntialias": true,
+    "occludeSpecular": 1,
+    "useMetalness": true,
+    "metalness": 0.119,
+    "metalnessMap": null,
+    "metalnessMapChannel": "r",
+    "metalnessMapUv": 0,
+    "metalnessMapTiling": [
+      1,
+      1
+    ],
+    "metalnessMapOffset": [
+      0,
+      0
+    ],
+    "conserveEnergy": true,
+    "shininess": 63.15,
+    "glossMap": null,
+    "glossMapChannel": "r",
+    "glossMapUv": 0,
+    "glossMapTiling": [
+      1,
+      1
+    ],
+    "glossMapOffset": [
+      0,
+      0
+    ],
+    "emissive": [
+      0,
+      0,
+      0
+    ],
+    "emissiveMap": null,
+    "emissiveMapChannel": "rgb",
+    "emissiveMapUv": 0,
+    "emissiveMapTiling": [
+      1,
+      1
+    ],
+    "emissiveMapOffset": [
+      0,
+      0
+    ],
+    "emissiveIntensity": 1,
+    "normalMap": 38094288,
+    "normalMapTiling": [
+      1,
+      1
+    ],
+    "normalMapOffset": [
+      0,
+      0
+    ],
+    "normalMapUv": 0,
+    "bumpMapFactor": 0.58,
+    "heightMap": null,
+    "heightMapChannel": "r",
+    "heightMapUv": 0,
+    "heightMapTiling": [
+      1,
+      1
+    ],
+    "heightMapOffset": [
+      0,
+      0
+    ],
+    "heightMapFactor": 1,
+    "alphaToCoverage": false,
+    "alphaTest": 0,
+    "opacity": 1,
+    "opacityMap": null,
+    "opacityMapChannel": "r",
+    "opacityMapUv": 0,
+    "opacityMapTiling": [
+      1,
+      1
+    ],
+    "opacityMapOffset": [
+      0,
+      0
+    ],
+    "reflectivity": 1,
+    "refraction": 0,
+    "refractionIndex": 0.6666666666666666,
+    "sphereMap": null,
+    "cubeMap": 55301985,
+    "cubeMapProjection": 0,
+    "cubeMapProjectionBox": {
+      "center": [
+        0,
+        0,
+        0
+      ],
+      "halfExtents": [
+        0.5,
+        0.5,
+        0.5
+      ]
+    },
+    "lightMap": null,
+    "lightMapChannel": "rgb",
+    "lightMapUv": 1,
+    "lightMapTiling": [
+      1,
+      1
+    ],
+    "lightMapOffset": [
+      0,
+      0
+    ],
+    "depthTest": true,
+    "depthWrite": true,
+    "cull": 0,
+    "blendType": 3,
+    "shader": "blinn",
+    "useFog": true,
+    "useLighting": true,
+    "useSkybox": true,
+    "aoMapVertexColor": false,
+    "diffuseMapVertexColor": false,
+    "emissiveMapVertexColor": false,
+    "specularMapVertexColor": false,
+    "metalnessMapVertexColor": false,
+    "opacityMapVertexColor": false,
+    "glossMapVertexColor": false,
+    "lightMapVertexColor": false,
+    "opacityFadesSpecular": true,
+    "alphaFade": 1,
+    "clearCoat": 0,
+    "clearCoatMap": null,
+    "clearCoatMapChannel": "r",
+    "clearCoatMapUv": 0,
+    "clearCoatMapTiling": [
+      1,
+      1
+    ],
+    "clearCoatMapOffset": [
+      0,
+      0
+    ],
+    "clearCoatVertexColor": false,
+    "clearCoatVertexColorChannel": "r",
+    "clearCoatGlossiness": 1,
+    "clearCoatGlossMap": null,
+    "clearCoatGlossMapChannel": "r",
+    "clearCoatGlossMapUv": 0,
+    "clearCoatGlossMapTiling": [
+      1,
+      1
+    ],
+    "clearCoatGlossMapOffset": [
+      0,
+      0
+    ],
+    "clearCoatGlossVertexColor": false,
+    "clearCoatGlossVertexColorChannel": "r",
+    "clearCoatBumpiness": 1,
+    "clearCoatNormalMap": null,
+    "clearCoatNormalMapUv": 0,
+    "clearCoatNormalMapTiling": [
+      1,
+      1
+    ],
+    "clearCoatNormalMapOffset": [
+      0,
+      0
+    ],
+    "clearCoatGloss": 1,
+    "diffuseTint": true,
+    "specularTint": false,
+    "emissiveTint": true,
+    "metalnessTint": true,
+    "sheenTint": true,
+    "sheenGlossTint": true,
+    "useTonemap": true,
+    "useGammaTonemap": true,
+    "anisotropyIntensity": 0,
+    "anisotropyRotation": 0,
+    "twoSidedLighting": false
+  },
+  "preload": false,
+  "tags": [
+    "Lynkco_0625Relive"
+  ],
+  "i18n": {},
+  "id": "258530562"
+}

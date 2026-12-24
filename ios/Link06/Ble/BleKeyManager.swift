@@ -1,0 +1,664 @@
+import Foundation
+import CoreBluetooth
+import Combine
+import Security
+
+final class BleKeyManager: NSObject, ObservableObject {
+    static let shared = BleKeyManager()
+
+    private static let serviceUUID = CBUUID(string: "02362AF7-CF3A-11E1-EFDE-0002A5D5C51B")
+    private static let writeUUID = CBUUID(string: "02362A10-CF3A-11E1-EFDE-0002A5D5C51B")
+    private static let notifyUUID = CBUUID(string: "02362A11-CF3A-11E1-EFDE-0002A5D5C51B")
+    private static let commandTTL: TimeInterval = 15
+
+    @Published private(set) var currentStatus: String = "未连接"
+    @Published private(set) var isReady: Bool = false
+    @Published private(set) var peConfirmed: Bool = false
+    @Published private(set) var hasVehicleStatus: Bool = false
+    @Published private(set) var carAllLocked: Bool = false
+    @Published private(set) var lastRssi: Int = 0
+    @Published private(set) var activeVin: String = ""
+
+    private var doorMask: Int = 0
+    private var windowMask: Int = 0
+    private var trunkState: Int = -1
+    private var hoodState: Int = -1
+    private var engineState: Int = 0
+
+    var onCommandConfirmed: ((Int) -> Void)?
+    var onStatusUpdated: (() -> Void)?
+
+    private var central: CBCentralManager!
+    private var peripheral: CBPeripheral?
+    private var writeChar: CBCharacteristic?
+
+    private var key: KeyProfile?
+    private var txKey = Data()
+    private var idKey = Data()
+    private var mobileId = Data()
+    private var digitalKey = Data()
+    private var vinBytes = Data()
+
+    private var radioRandom = Data()
+    private var phoneRandom = Data()
+    private var vehicleRandom = Data()
+    private var authKey = Data()
+    private var phoneKey = Data()
+    private var sessionKey: Data?
+
+    private var sequence: UInt16 = 1
+    private var carProtoVer: Int = 3
+    private var controlCounter: UInt32 = 0
+    private var pendingCommand: Int = 0
+    private var pendingAt: Date = .distantPast
+    private var lastCommand: Int = 0
+    private var handshakeFailures: Int = 0
+    private var lastPeSent: Int = -1
+    private var peRetryCount: Int = 0
+    private var stopped: Bool = true
+    private var writeQueue: [Data] = []
+
+    private var reconnectWork: DispatchWorkItem?
+    private var handshakeWork: DispatchWorkItem?
+    private var peRetryWork: DispatchWorkItem?
+    private var rssiTimer: Timer?
+
+    private override init() {
+        super.init()
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [
+                CBCentralManagerOptionRestoreIdentifierKey: "dev.link06.ble.central",
+                CBCentralManagerOptionShowPowerAlertKey: true
+            ]
+        )
+    }
+
+    var isPassiveEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "passive_enabled")
+    }
+
+    func matchesVehicle(_ vin: String) -> Bool {
+        isReady && !vin.isEmpty && vin.caseInsensitiveCompare(activeVin) == .orderedSame
+    }
+
+    func connect() {
+        guard isPassiveEnabled else {
+            stopCleanly("未启用蓝牙钥匙")
+            return
+        }
+        guard loadKey() else { return }
+        stopped = false
+        pendingCommand = 0
+        if central.state == .poweredOn {
+            startScanOrPendingConnect()
+        } else {
+            updateStatus("等待系统蓝牙就绪")
+        }
+    }
+
+    func disconnect() {
+        stopped = true
+        pendingCommand = 0
+        if sessionKey != nil && peConfirmed {
+            sendPeSwitch(0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.stopCleanly("无感进入服务已停止")
+            }
+        } else {
+            stopCleanly("蓝牙钥匙已停止")
+        }
+    }
+
+    func sendCommand(_ command: Int) {
+        guard (1...7).contains(command) else { return }
+        guard loadKey() else { return }
+        stopped = false
+        if sessionKey != nil && peripheral != nil {
+            sendControl(command)
+        } else {
+            pendingCommand = command
+            pendingAt = Date()
+            updateStatus("正在连接，准备发送指令")
+            if central.state == .poweredOn {
+                startScanOrPendingConnect()
+            }
+        }
+    }
+
+    func applySnapshot(to previous: VehicleStatus?) -> VehicleStatus? {
+        guard hasVehicleStatus else { return previous }
+        var st = previous ?? VehicleStatus()
+        st.hasDoorLockStatus = true
+        st.allDoorsLocked = carAllLocked
+        for i in 0..<4 {
+            st.doorOpen[i] = (doorMask & (1 << i)) != 0
+            st.doorOpenState[i] = st.doorOpen[i] ? 1 : 0
+            st.winPos[i] = (windowMask & (1 << i)) != 0 ? 100 : 0
+        }
+        st.anyDoorOpen = doorMask != 0
+        st.winState = windowMask == 0 ? 0 : 2
+        st.trunkState = trunkState
+        st.hoodState = hoodState
+        st.trunkOpen = trunkState == 1
+        st.hoodOpen = hoodState == 1
+        if engineState == 1 { st.engineStatus = "engine_running" }
+        return st
+    }
+
+    // MARK: - Internal State
+
+    @discardableResult
+    private func loadKey() -> Bool {
+        let profile = KeychainStore.loadKeyProfile()
+        guard profile.isValid else {
+            key = nil
+            stopCleanly("未配置有效的 DK1.5 钥匙")
+            return false
+        }
+        key = profile
+        activeVin = profile.vin
+        vinBytes = Dk15Crypto.vinBytes(profile.vin)
+        txKey = profile.txKeyBytes
+        idKey = profile.idKeyBytes
+        mobileId = profile.mobileIdBytes
+        digitalKey = profile.dkBytes
+        return true
+    }
+
+    private func startScanOrPendingConnect() {
+        guard !stopped, peripheral == nil, key != nil, central.state == .poweredOn else { return }
+        central.stopScan()
+        // Scan broadly in foreground so manufacturer-data-only vehicle ads match reliably.
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        updateStatus("正在寻找已绑定的车辆")
+    }
+
+    private func scheduleReconnect(after seconds: TimeInterval) {
+        reconnectWork?.cancel()
+        guard !stopped else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.stopped, self.sessionKey == nil else { return }
+            self.startScanOrPendingConnect()
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func closePeripheral() {
+        central.stopScan()
+        reconnectWork?.cancel()
+        handshakeWork?.cancel()
+        peRetryWork?.cancel()
+        rssiTimer?.invalidate()
+        rssiTimer = nil
+        writeQueue.removeAll()
+        sessionKey = nil
+        isReady = false
+        hasVehicleStatus = false
+        peConfirmed = false
+        lastCommand = 0
+        lastPeSent = -1
+        peRetryCount = 0
+        writeChar = nil
+        if let p = peripheral {
+            p.delegate = nil
+            central.cancelPeripheralConnection(p)
+            peripheral = nil
+        }
+    }
+
+    private func stopCleanly(_ status: String) {
+        stopped = true
+        pendingCommand = 0
+        closePeripheral()
+        updateStatus(status)
+    }
+
+    private func updateStatus(_ text: String) {
+        currentStatus = text
+        isReady = sessionKey != nil
+        onStatusUpdated?()
+    }
+
+    private func nextSequence() -> UInt16 {
+        let cur = sequence
+        sequence &+= 1
+        return cur
+    }
+
+    private func enqueueWrite(_ data: Data) {
+        guard peripheral != nil, writeChar != nil else { return }
+        writeQueue.append(data)
+        flushWrites()
+    }
+
+    private func flushWrites() {
+        guard let p = peripheral, let ch = writeChar else { return }
+        let useNoResp = ch.properties.contains(.writeWithoutResponse)
+        while !writeQueue.isEmpty {
+            if useNoResp && !p.canSendWriteWithoutResponse {
+                return
+            }
+            let packet = writeQueue.removeFirst()
+            p.writeValue(packet, for: ch, type: useNoResp ? .withoutResponse : .withResponse)
+            if !useNoResp { return }
+        }
+    }
+
+    // MARK: - DK1.5 Handshake & Protocol
+
+    private func beginHandshake() {
+        guard let p = peripheral, writeChar != nil else { return }
+        let mtu = p.maximumWriteValueLength(for: .withoutResponse)
+        if mtu < 80 {
+            updateStatus("车辆蓝牙 MTU 不足 (\(mtu))")
+            closePeripheral()
+            scheduleReconnect(after: 3)
+            return
+        }
+        updateStatus("正在验证数字钥匙")
+        enqueueWrite(Data("123456".utf8))
+
+        handshakeWork?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.stopped, self.sessionKey == nil else { return }
+            self.handshakeFailures += 1
+            self.updateStatus(self.handshakeFailures >= 4 ? "握手连续失败，60秒后重试" : "握手超时，等待重连")
+            self.closePeripheral()
+            self.scheduleReconnect(after: self.handshakeFailures >= 4 ? 60 : 1.5)
+        }
+        handshakeWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self = self, self.peripheral != nil, self.sessionKey == nil, !self.stopped else { return }
+            let confirm = Dk15Crypto.confirmation(communicationKey: self.txKey, radioRandom: self.radioRandom)
+            self.enqueueWrite(Dk15Crypto.frame(version: self.carProtoVer, command: 1, payload: confirm, sequence: self.nextSequence()))
+        }
+    }
+
+    private func onFrame(_ frame: Data) {
+        guard Dk15Crypto.validFrame(frame) else {
+            updateStatus("收到无效蓝牙帧")
+            return
+        }
+        let bytes = Data(frame)
+        let length = (Int(bytes[2]) << 8) | Int(bytes[3])
+        let command = (UInt16(bytes[4]) << 8) | UInt16(bytes[5])
+        let payload = Data(bytes[8..<length])
+
+        do {
+            if command <= 5 && sessionKey != nil { return }
+            switch command {
+            case 1:
+                phoneRandom = randomBytes(8)
+                var plain = Data(capacity: 40)
+                plain.append(mobileId)
+                plain.append(phoneRandom)
+                plain.append(digitalKey.prefix(16))
+                let enc = try Dk15Crypto.gcmEncrypt(key: txKey, plaintext: plain)
+                enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 2, payload: enc, sequence: nextSequence()))
+
+            case 2:
+                try requireAccepted(payload)
+                let plain = try Dk15Crypto.gcmDecrypt(key: txKey, ciphertextAndTag: Data(payload.dropFirst(2)))
+                guard plain.count >= 25 else { throw Dk15Error.invalidLength("车辆随机数不完整") }
+                vehicleRandom = Data(plain[17..<25])
+                var proof = Data(capacity: 25)
+                proof.append(vinBytes)
+                proof.append(vehicleRandom)
+                let enc = try Dk15Crypto.gcmEncrypt(key: idKey, plaintext: proof)
+                enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 3, payload: enc, sequence: nextSequence()))
+
+            case 3:
+                try requireAccepted(payload)
+                _ = try Dk15Crypto.gcmDecrypt(key: idKey, ciphertextAndTag: Data(payload.dropFirst(2)))
+                let enc = try Dk15Crypto.gcmEncrypt(key: idKey, plaintext: digitalKey)
+                enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 4, payload: enc, sequence: nextSequence()))
+
+            case 4:
+                try requireAccepted(payload)
+                authKey = try Dk15Crypto.authenticationKey(
+                    identityKey: idKey,
+                    mobileId: mobileId,
+                    phoneRandom: phoneRandom,
+                    vin: vinBytes,
+                    vehicleRandom: vehicleRandom,
+                    digitalKey: digitalKey
+                )
+                phoneKey = randomBytes(32)
+                let enc = try Dk15Crypto.gcmEncrypt(key: authKey, plaintext: phoneKey)
+                enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 5, payload: enc, sequence: nextSequence()))
+
+            case 5:
+                try requireAccepted(payload)
+                let vehicleKey = try Dk15Crypto.gcmDecrypt(key: authKey, ciphertextAndTag: Data(payload.dropFirst(2)))
+                guard vehicleKey.count == 32 else { throw Dk15Error.invalidLength("车辆会话密钥不完整") }
+                sessionKey = Dk15Crypto.sessionKey(
+                    authenticationKey: authKey,
+                    vehicleKey: vehicleKey,
+                    phoneKey: phoneKey,
+                    vin: vinBytes,
+                    mobileId: mobileId
+                )
+                controlCounter = Dk15Crypto.counter(phoneKey: phoneKey, vehicleKey: vehicleKey)
+                handshakeFailures = 0
+                peRetryCount = 0
+                lastPeSent = -1
+                handshakeWork?.cancel()
+                updateStatus("蓝牙钥匙已就绪")
+                startRssiTimer()
+                sendPreSync()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    guard let self = self, !self.stopped, self.sessionKey != nil, self.peripheral != nil else { return }
+                    self.sendPeSwitch(2)
+                }
+                if pendingCommand != 0 {
+                    if Date().timeIntervalSince(pendingAt) <= Self.commandTTL {
+                        sendControl(pendingCommand)
+                    } else {
+                        updateStatus("排队指令已过期，未发送")
+                    }
+                    pendingCommand = 0
+                }
+
+            case 0x0100:
+                if lastCommand != 0 {
+                    updateStatus("车端已响应指令 \(lastCommand)，等待状态同步")
+                }
+
+            case 0x0101:
+                guard let sk = sessionKey else { return }
+                _ = try Dk15Crypto.gcmDecrypt(key: sk, ciphertextAndTag: payload)
+                enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x2000, payload: Data([0xFF]), sequence: 0))
+                updateStatus("车端已确认指令 \(lastCommand)")
+                onCommandConfirmed?(lastCommand)
+
+            case 0x0102:
+                guard let sk = sessionKey else { return }
+                let statusBytes = try Dk15Crypto.gcmDecrypt(key: sk, ciphertextAndTag: payload)
+                parseStatus(statusBytes)
+
+            case 0x0501:
+                handlePeResponse(payload)
+
+            default:
+                break
+            }
+        } catch {
+            if sessionKey == nil {
+                updateStatus("钥匙协议校验失败，等待重连")
+                closePeripheral()
+                scheduleReconnect(after: 2.5)
+            }
+        }
+    }
+
+    private func requireAccepted(_ payload: Data) throws {
+        guard Dk15Crypto.accepted(payload) else {
+            throw Dk15Error.cryptoFailed("车辆拒绝了钥匙")
+        }
+    }
+
+    private func sendPreSync() {
+        guard let sk = sessionKey else { return }
+        let seq = nextSequence()
+        let time = UInt32(Date().timeIntervalSince1970)
+        var data = Data([
+            UInt8(seq >> 8), UInt8(seq & 0xFF),
+            UInt8((time >> 24) & 0xFF), UInt8((time >> 16) & 0xFF),
+            UInt8((time >> 8) & 0xFF), UInt8(time & 0xFF),
+            1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
+        ])
+        if mobileId.count >= 8 {
+            data.replaceSubrange(12..<20, with: mobileId.prefix(8))
+        }
+        if let enc = try? Dk15Crypto.gcmEncrypt(key: sk, plaintext: data) {
+            enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x0109, payload: enc, sequence: seq))
+        }
+    }
+
+    private func sendControl(_ command: Int) {
+        guard let sk = sessionKey, peripheral != nil, (1...7).contains(command) else { return }
+        let nonce = randomBytes(8)
+        let ctr = controlCounter
+        controlCounter &+= 1
+        var data = Data(capacity: 14)
+        data.append(0)
+        data.append(UInt8(command))
+        data.append(UInt8((ctr >> 24) & 0xFF))
+        data.append(UInt8((ctr >> 16) & 0xFF))
+        data.append(UInt8((ctr >> 8) & 0xFF))
+        data.append(UInt8(ctr & 0xFF))
+        data.append(nonce)
+        lastCommand = command
+        if let enc = try? Dk15Crypto.gcmEncrypt(key: sk, plaintext: data) {
+            enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x0100, payload: enc, sequence: nextSequence()))
+            updateStatus("已发送指令 \(command)，等待车端确认")
+        } else {
+            updateStatus("指令加密失败，未发送")
+        }
+    }
+
+    private func sendPeSwitch(_ value: UInt8) {
+        peRetryWork?.cancel()
+        if carProtoVer == 1 { return }
+        guard let sk = sessionKey else { return }
+        if value == 1 && !isPassiveEnabled { return }
+        lastPeSent = Int(value)
+        guard let enc = try? Dk15Crypto.gcmEncrypt(key: sk, plaintext: Data([value])) else {
+            updateStatus("无感进入设置失败")
+            return
+        }
+        enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x0501, payload: enc, sequence: nextSequence()))
+        if value == 1 || value == 2 {
+            let delay: TimeInterval = peRetryCount < 3 ? 3.5 : 6.0
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.stopped, self.sessionKey != nil, self.peripheral != nil,
+                      !self.peConfirmed, self.carProtoVer != 1, self.isPassiveEnabled else { return }
+                guard self.peRetryCount < 5 else { return }
+                self.peRetryCount += 1
+                self.sendPeSwitch(1)
+            }
+            peRetryWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        updateStatus(value == 2 ? "正在查询车端无感进入状态" : value == 1 ? "正在启用车端无感进入" : "正在停用无感进入")
+    }
+
+    private func handlePeResponse(_ payload: Data) {
+        let sent = lastPeSent
+        lastPeSent = -1
+        let p = Data(payload)
+        guard p.count >= 4, p[2] == 0x90, p[3] == 0x00 else {
+            updateStatus("车端未确认无感进入设置")
+            return
+        }
+        let on = p[1] == 1
+        peConfirmed = on
+        if on {
+            peRetryCount = 0
+            peRetryWork?.cancel()
+            updateStatus("无感进入已开启 · 由车辆判断靠近与离车")
+        } else {
+            updateStatus("车端无感进入未开启")
+            if sent == 2 && isPassiveEnabled {
+                peRetryCount = 0
+                sendPeSwitch(1)
+            }
+        }
+    }
+
+    private func parseStatus(_ raw: Data) {
+        let data = Data(raw)
+        guard data.count >= 8 else { return }
+        doorMask = ((data[0] & 3) != 0 ? 1 : 0)
+            | (((data[0] >> 2) & 3) != 0 ? 2 : 0)
+            | (((data[0] >> 4) & 3) != 0 ? 4 : 0)
+            | (((data[0] >> 6) & 3) != 0 ? 8 : 0)
+        var lockKnown = true
+        for i in 0..<4 {
+            if ((data[1] >> (i * 2)) & 3) > 1 { lockKnown = false }
+        }
+        carAllLocked = lockKnown && data[1] == 0x55
+        windowMask = ((data[2] & 3) != 0 ? 1 : 0)
+            | (((data[2] >> 2) & 3) != 0 ? 2 : 0)
+            | (((data[2] >> 4) & 3) != 0 ? 4 : 0)
+            | (((data[2] >> 6) & 3) != 0 ? 8 : 0)
+        hoodState = Int((data[3] >> 2) & 3)
+        trunkState = Int((data[3] >> 4) & 3)
+        engineState = Int((data[4] >> 5) & 3)
+        hasVehicleStatus = lockKnown
+        updateStatus(peConfirmed
+            ? "无感进入已开启 · \(carAllLocked ? "已上锁" : "未完全上锁")"
+            : "蓝牙已连接 · \(lockKnown ? (carAllLocked ? "已上锁" : "未完全上锁") : "锁止状态未知")")
+    }
+
+    private func startRssiTimer() {
+        rssiTimer?.invalidate()
+        rssiTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
+            guard let self = self, !self.stopped, self.sessionKey != nil else { return }
+            self.peripheral?.readRSSI()
+        }
+    }
+
+    private func randomBytes(_ count: Int) -> Data {
+        var data = Data(count: count)
+        _ = data.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+        return data
+    }
+}
+
+extension BleKeyManager: CBCentralManagerDelegate, CBPeripheralDelegate {
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+           let p = peripherals.first {
+            if loadKey() {
+                stopped = false
+                peripheral = p
+                p.delegate = self
+            }
+        }
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            if !stopped || (isPassiveEnabled && KeychainStore.loadKeyProfile().isValid) {
+                if loadKey() {
+                    stopped = false
+                    startScanOrPendingConnect()
+                }
+            }
+        case .poweredOff:
+            closePeripheral()
+            updateStatus("系统蓝牙已关闭")
+        case .unauthorized:
+            updateStatus("请在系统设置授予蓝牙权限")
+        default:
+            break
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        guard !stopped, peripheral == nil,
+              let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+              let matched = Dk15Crypto.parseAdvertisement(mfgData: mfg, vin: vinBytes, txKey: txKey) else {
+            return
+        }
+        radioRandom = matched.radioRandom
+        carProtoVer = matched.protoVer
+        lastRssi = RSSI.intValue
+        if let dkId = key?.dkId, !dkId.isEmpty {
+            UserDefaults.standard.set(p.identifier.uuidString, forKey: "ble_uuid_\(dkId)")
+        }
+        central.stopScan()
+        peripheral = p
+        p.delegate = self
+        updateStatus("已验证车辆广播，正在连接")
+        central.connect(p, options: nil)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        guard p == peripheral else { return }
+        updateStatus("已连接，读取钥匙服务")
+        p.discoverServices([Self.serviceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        guard p == peripheral else { return }
+        closePeripheral()
+        updateStatus("蓝牙连接失败，等待重试")
+        scheduleReconnect(after: 2)
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        guard p == peripheral else { return }
+        closePeripheral()
+        if !stopped {
+            updateStatus("连接已断开，等待车辆")
+            scheduleReconnect(after: 2)
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard p == peripheral, error == nil,
+              let svc = p.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
+            updateStatus("车辆不是受支持的 DK1.5 钥匙服务")
+            closePeripheral()
+            scheduleReconnect(after: 5)
+            return
+        }
+        p.discoverCharacteristics([Self.writeUUID, Self.notifyUUID], for: svc)
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard p == peripheral, error == nil, let chars = service.characteristics else {
+            stopCleanly("钥匙读写通道不完整")
+            return
+        }
+        writeChar = chars.first(where: { $0.uuid == Self.writeUUID })
+        guard writeChar != nil, let notifyChar = chars.first(where: { $0.uuid == Self.notifyUUID }) else {
+            stopCleanly("钥匙读写通道不完整")
+            return
+        }
+        p.setNotifyValue(true, for: notifyChar)
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard p == peripheral else { return }
+        if error != nil {
+            closePeripheral()
+            scheduleReconnect(after: 2)
+            return
+        }
+        if characteristic.isNotifying {
+            beginHandshake()
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard p == peripheral, error == nil, let value = characteristic.value else { return }
+        onFrame(value)
+    }
+
+    func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        if error != nil {
+            updateStatus("蓝牙写入失败，未重复发送")
+            closePeripheral()
+            scheduleReconnect(after: 2)
+        } else {
+            flushWrites()
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) {
+        flushWrites()
+    }
+
+    func peripheral(_ p: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        if error == nil { lastRssi = RSSI.intValue }
+    }
+}

@@ -1,0 +1,65 @@
+{
+  "default": "银盐白",
+  "order": [
+    ["森珀绿", 365],
+    ["冰川绿", 365],
+    ["暮光紫", 394],
+    ["落樱粉", 367],
+    ["樱花粉", 367],
+    ["沙丘米", 368],
+    ["银盐白", 370],
+    ["薄雾蓝", 370],
+    ["极地灰", 372],
+    ["极光绿", 372],
+    ["Shero紫", 394]
+  ],
+  "grade": {
+    "极光绿": 1.5
+  },
+  "matte": ["森珀绿"],
+  "metal": ["极地灰", "极光绿", "暮光紫", "Shero紫"],
+  "tune": {
+    "森珀绿": [0.200, 0.222, 0.190],
+    "Shero紫": [0.235, 0.200, 0.320],
+    "落樱粉": [0.260, 0.165, 0.175],
+    "沙丘米": [0.510, 0.455, 0.340],
+    "银盐白": [0.680, 0.672, 0.635],
+    "极地灰": [0.047, 0.051, 0.055],
+    "极光绿": [0.022, 0.060, 0.040],
+    "暮光紫": [0.098, 0.075, 0.098],
+    "樱花粉": [0.330, 0.210, 0.275],
+    "薄雾蓝": [0.370, 0.420, 0.455],
+    "冰川绿": [0.240, 0.380, 0.355]
+  },
+  "swatch": {
+    "森珀绿": "#a3ada0",
+    "Shero紫": "#a198ae",
+    "落樱粉": "#b59ba2",
+    "沙丘米": "#c9c2b0",
+    "银盐白": "#eeeeea",
+    "极地灰": "#5c5f63",
+    "极光绿": "#2f3f36",
+    "暮光紫": "#786b78",
+    "樱花粉": "#b898a8",
+    "薄雾蓝": "#8f9ba3",
+    "冰川绿": "#8ca9ad"
+  },
+  "neon": {
+    "银盐白": { "face": "#e6e6e2", "flop": "#969ca4", "spec": "#eff1f4", "metal": 0.06, "broad": 0.22, "coat": 1.0, "coatGain": 1.45, "flopPow": 1.9, "matte": 0, "flake": 0.01, "diffGain": 1.35 },
+    "薄雾蓝": { "face": "#8a959d", "flop": "#4b555e", "spec": "#a8b3bc", "metal": 0.04, "broad": 0.20, "coat": 1.0, "coatGain": 1.52, "flopPow": 1.85, "matte": 0, "flake": 0.0, "diffGain": 1.26 },
+    "沙丘米": { "face": "#cfc8b8", "flop": "#7e7666", "spec": "#e0d9ca", "metal": 0.05, "broad": 0.22, "coat": 1.0, "coatGain": 1.48, "flopPow": 1.9, "matte": 0, "flake": 0.0, "diffGain": 1.32 },
+    "冰川绿": { "face": "#88a6aa", "flop": "#435e63", "spec": "#a8c3c7", "metal": 0.05, "broad": 0.22, "coat": 1.0, "coatGain": 1.52, "flopPow": 1.85, "matte": 0, "flake": 0.0, "diffGain": 1.28 },
+    "落樱粉": { "face": "#ac99a1", "flop": "#605058", "spec": "#c4b4bb", "metal": 0.14, "broad": 0.36, "coat": 1.0, "coatGain": 1.52, "flopPow": 1.85, "matte": 0, "flake": 0.03, "diffGain": 1.28 },
+    "樱花粉": { "face": "#ac8e9e", "flop": "#5e4754", "spec": "#c5a8b7", "metal": 0.18, "broad": 0.44, "coat": 1.0, "coatGain": 1.52, "flopPow": 1.85, "matte": 0, "flake": 0.03, "diffGain": 1.26 },
+    "Shero紫": { "face": "#9993ab", "flop": "#524d66", "spec": "#b5afc7", "metal": 0.24, "broad": 0.46, "coat": 1.0, "coatGain": 1.52, "flopPow": 1.8, "matte": 0, "flake": 0.04, "diffGain": 1.26 },
+    "暮光紫": { "face": "#4f424e", "flop": "#1e161f", "spec": "#6c5d6d", "metal": 0.65, "broad": 0.78, "coat": 1.0, "coatGain": 1.65, "flopPow": 1.7, "matte": 0, "flake": 0.07, "diffGain": 1.22 },
+    "极地灰": { "face": "#6d7176", "flop": "#2d3035", "spec": "#92969c", "metal": 0.68, "broad": 0.84, "coat": 1.0, "coatGain": 1.68, "flopPow": 1.65, "matte": 0, "flake": 0.07, "diffGain": 1.24 },
+    "极光绿": { "face": "#1e3d30", "flop": "#07130d", "spec": "#345d4b", "metal": 0.66, "broad": 0.82, "coat": 1.0, "coatGain": 1.72, "flopPow": 1.6, "matte": 0, "flake": 0.08, "diffGain": 1.26 },
+    "森珀绿": { "face": "#96a292", "flop": "#475146", "spec": "#b4c0b2", "metal": 0.34, "broad": 0.78, "coat": 0.18, "coatGain": 0.60, "flopPow": 1.45, "matte": 1, "flake": 0.04, "diffGain": 1.30 }
+  },
+  "finishes": {
+    "piano": { "face": "#040506", "flop": "#010102", "spec": "#0a0b0e", "metal": 0.04, "broad": 0.12, "coat": 0.85, "coatGain": 0.72, "flopPow": 2.0, "matte": 0, "flake": 0.0, "diffGain": 0.75 },
+    "rimSilver": { "face": "#c8cdd2", "flop": "#7c8288", "spec": "#dce2e8", "metal": 0.94, "broad": 1.05, "coat": 0.75, "coatGain": 1.35, "flopPow": 1.6, "matte": 0, "flake": 0.0, "diffGain": 1.0 },
+    "rimDark": { "face": "#16181c", "flop": "#08090c", "spec": "#353a42", "metal": 0.65, "broad": 0.75, "coat": 0.9, "coatGain": 1.35, "flopPow": 1.8, "matte": 0, "flake": 0.0, "diffGain": 1.0 }
+  }
+}
