@@ -107,11 +107,23 @@ struct VehicleStatus: Equatable {
     var tyreWarn: [Bool] = [false, false, false, false]
     var issues: [(String, String)] = []
     var abnormalAlert: String = ""
+    var hasPosition: Bool = false
+    var latitude: Double = .nan
+    var longitude: Double = .nan
+    var marsCoordinates: Bool = false
+    var posCanBeTrusted: Bool = true
+    var posUploadEnabled: Bool = true
+    var altitude: String = ""
+    var direction: Double = .nan
+    var posTime: String = ""
 
     static func == (lhs: VehicleStatus, rhs: VehicleStatus) -> Bool {
         lhs.vin == rhs.vin && lhs.statusTime == rhs.statusTime && lhs.allDoorsLocked == rhs.allDoorsLocked
             && lhs.engineStatus == rhs.engineStatus && lhs.doorOpen == rhs.doorOpen && lhs.trunkOpen == rhs.trunkOpen
             && lhs.winState == rhs.winState && lhs.distanceToEmpty == rhs.distanceToEmpty && lhs.interiorTemp == rhs.interiorTemp
+            && lhs.hasPosition == rhs.hasPosition
+            && (!lhs.hasPosition || (lhs.latitude == rhs.latitude && lhs.longitude == rhs.longitude))
+            && lhs.posUploadEnabled == rhs.posUploadEnabled
     }
 }
 
@@ -122,10 +134,42 @@ struct TripRecord: Identifiable {
     var distance: Double
     var averageSpeed: Double
     var fuel: Double
+    var fuelIsPer100Km: Bool = false
     var electric: Double
     var regeneration: Double
     var startAddress: String
     var endAddress: String
+    var startLat: Double? = nil
+    var startLon: Double? = nil
+    var startMars: Bool = false
+    var endLat: Double? = nil
+    var endLon: Double? = nil
+    var endMars: Bool = false
+
+    /// 百公里油耗 (L/100km). CarShare 2.0 TSP returns L/100km directly; V1 returns total fuel (L).
+    var fuelPer100Km: Double? {
+        guard fuel.isFinite, fuel > 0 else { return nil }
+        if fuelIsPer100Km {
+            return fuel <= 100 ? fuel : nil
+        }
+        guard distance.isFinite, distance >= 0.2 else { return nil }
+        let rate = (fuel / distance) * 100.0
+        return (rate.isFinite && rate > 0 && rate <= 100) ? rate : nil
+    }
+
+    /// 单次行程总耗油 (L).
+    var totalFuelLiters: Double? {
+        guard fuel.isFinite, fuel > 0 else { return nil }
+        if fuelIsPer100Km {
+            guard fuel <= 100, distance.isFinite, distance > 0 else { return nil }
+            let total = fuel * distance / 100.0
+            return (total.isFinite && total > 0) ? total : nil
+        }
+        return fuel
+    }
+
+    var hasStartCoord: Bool { startLat != nil && startLon != nil }
+    var hasEndCoord: Bool { endLat != nil && endLon != nil }
 }
 
 struct TripPage {
@@ -644,6 +688,23 @@ final class LynkCloudClient {
             st.engineStatus = stringVal(basic["engineStatus"])
             st.distanceToEmpty = stringVal(basic["distanceToEmpty"])
             st.speed = stringVal(basic["speed"])
+            if let dir = Double(stringVal(basic["direction"])), dir.isFinite {
+                st.direction = dir
+            }
+            if let pos = (basic["position"] as? [String: Any]) ?? (vs["position"] as? [String: Any]) {
+                st.posCanBeTrusted = boolVal(pos["posCanBeTrusted"], default: true)
+                if pos["carLocatorStatUploadEn"] != nil && !(pos["carLocatorStatUploadEn"] is NSNull) {
+                    st.posUploadEnabled = boolVal(pos["carLocatorStatUploadEn"], default: true)
+                }
+                st.altitude = cleanNumber(stringVal(pos["altitude"]))
+                st.posTime = stringVal(pos["updateTime"])
+                if let parsed = CoordTransform.parseCoordDict(pos) {
+                    st.hasPosition = true
+                    st.latitude = parsed.lat
+                    st.longitude = parsed.lon
+                    st.marsCoordinates = parsed.isMars
+                }
+            }
         }
         if let add = vs["additionalVehicleStatus"] as? [String: Any] {
             if let m = add["maintenanceStatus"] as? [String: Any] {
@@ -885,23 +946,73 @@ final class LynkCloudClient {
         let list = data["list"] as? [[String: Any]] ?? []
         let pag = data["pagination"] as? [String: Any]
         let total = intVal(pag?["totalSize"] ?? pag?["totleSize"], default: list.count)
-        let records: [TripRecord] = list.map { item in
-            let startTs = normTs(item["startTime"])
-            let rawId = stringVal(item["tripId"])
-            return TripRecord(
-                id: rawId.isEmpty ? UUID().uuidString : "\(rawId)_\(startTs)",
-                startTime: startTs,
-                endTime: normTs(item["endTime"]),
-                distance: Double(stringVal(item["traveledDistance"])) ?? .nan,
-                averageSpeed: Double(stringVal(item["avgSpeed"])) ?? .nan,
-                fuel: Double(stringVal(item["fuelConsumption"])) ?? .nan,
-                electric: Double(stringVal(item["electricConsumption"])) ?? .nan,
-                regeneration: Double(stringVal(item["electricRegeneration"])) ?? .nan,
-                startAddress: address(item, regeo: "startRegeo", keys: ["firstAddress", "firstAdress"]),
-                endAddress: address(item, regeo: "endRegeo", keys: ["secondAddress", "secondAdress"])
-            )
-        }.sorted { $0.startTime > $1.startTime }
+        let v2 = (try? await isCarShare20(vin: session.vin)) ?? false
+        let records: [TripRecord] = list.map { Self.parseTripItem($0, isCarShare20: v2) }
+            .sorted { $0.startTime > $1.startTime }
         return TripPage(records: records, total: total, page: page, pageSize: 5)
+    }
+
+    static func parseTripItem(_ item: [String: Any], isCarShare20: Bool) -> TripRecord {
+        let startTs = staticNormTs(item["startTime"])
+        let rawId = staticStringVal(item["tripId"])
+        let endpoints = extractTripEndpoints(item)
+        return TripRecord(
+            id: rawId.isEmpty ? UUID().uuidString : "\(rawId)_\(startTs)",
+            startTime: startTs,
+            endTime: staticNormTs(item["endTime"]),
+            distance: Double(staticStringVal(item["traveledDistance"])) ?? .nan,
+            averageSpeed: Double(staticStringVal(item["avgSpeed"])) ?? .nan,
+            fuel: Double(staticStringVal(item["fuelConsumption"])) ?? .nan,
+            fuelIsPer100Km: isCarShare20,
+            electric: Double(staticStringVal(item["electricConsumption"])) ?? .nan,
+            regeneration: Double(staticStringVal(item["electricRegeneration"])) ?? .nan,
+            startAddress: staticAddress(item, regeo: "startRegeo", keys: ["firstAddress", "firstAdress", "tripStartAddr", "startAddress"]),
+            endAddress: staticAddress(item, regeo: "endRegeo", keys: ["secondAddress", "secondAdress", "tripEndAddr", "endAddress"]),
+            startLat: endpoints.start?.lat,
+            startLon: endpoints.start?.lon,
+            startMars: endpoints.start?.isMars ?? false,
+            endLat: endpoints.end?.lat,
+            endLon: endpoints.end?.lon,
+            endMars: endpoints.end?.isMars ?? false
+        )
+    }
+
+    private static func extractTripEndpoints(_ item: [String: Any]) -> (start: (lat: Double, lon: Double, isMars: Bool)?, end: (lat: Double, lon: Double, isMars: Bool)?) {
+        func extractFromArray(_ key: String) -> (start: (lat: Double, lon: Double, isMars: Bool)?, end: (lat: Double, lon: Double, isMars: Bool)?)? {
+            guard let arr = item[key] as? [[String: Any]], !arr.isEmpty else { return nil }
+            let pts: [(lat: Double, lon: Double, isMars: Bool)] = arr.compactMap { entry in
+                if let pos = entry["position"] as? [String: Any], let c = CoordTransform.parseCoordDict(pos) {
+                    return c
+                }
+                return CoordTransform.parseCoordDict(entry)
+            }
+            guard let first = pts.first, let last = pts.last else { return nil }
+            return (first, last)
+        }
+        if let found = extractFromArray("trackpoints") { return found }
+        if let found = extractFromArray("waypoints") { return found }
+        let startPos = (item["startPosition"] as? [String: Any]).flatMap(CoordTransform.parseCoordDict)
+        let endPos = (item["endPosition"] as? [String: Any]).flatMap(CoordTransform.parseCoordDict)
+        return (startPos, endPos)
+    }
+
+    private static func staticNormTs(_ v: Any?) -> Int64 {
+        let raw: Int64
+        if let n = v as? NSNumber { raw = n.int64Value }
+        else if let s = v as? String, let i = Int64(s) { raw = i }
+        else { raw = 0 }
+        return raw > 0 && raw < 100_000_000_000 ? raw * 1000 : raw
+    }
+
+    private static func staticAddress(_ item: [String: Any], regeo: String, keys: [String]) -> String {
+        for k in keys {
+            let v = staticStringVal(item[k])
+            if !v.isEmpty { return v }
+        }
+        if let obj = item[regeo] as? [String: Any] {
+            return staticStringVal(obj["formatted_address"])
+        }
+        return ""
     }
 
     // MARK: - Digital Key Fetch
@@ -1384,22 +1495,6 @@ final class LynkCloudClient {
     private func saneTemp(_ s: String, min: Double, max: Double) -> String {
         guard let d = Double(s), !d.isNaN, d >= min, d <= max else { return "" }
         return cleanNumber(s)
-    }
-
-    private func normTs(_ v: Any?) -> Int64 {
-        let raw = int64Val(v)
-        return raw > 0 && raw < 100_000_000_000 ? raw * 1000 : raw
-    }
-
-    private func address(_ item: [String: Any], regeo: String, keys: [String]) -> String {
-        for k in keys {
-            let v = stringVal(item[k])
-            if !v.isEmpty { return v }
-        }
-        if let obj = item[regeo] as? [String: Any] {
-            return stringVal(obj["formatted_address"])
-        }
-        return ""
     }
 
     static func tyreStateText(_ state: Int) -> String {

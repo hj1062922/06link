@@ -224,6 +224,9 @@ struct Car3DWebView: UIViewRepresentable {
                 try { window.webkit.messageHandlers.heroHost.postMessage({event:'failed', data: String(m || '')}); } catch(e) {}
             }
         };
+        document.addEventListener('touchmove', function(e) {
+            if (e.cancelable) { e.preventDefault(); }
+        }, { passive: false });
         """
         config.userContentController.addUserScript(WKUserScript(source: bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.add(WeakMessageProxy(context.coordinator), name: "heroHost")
@@ -235,6 +238,15 @@ struct Car3DWebView: UIViewRepresentable {
         web.scrollView.isScrollEnabled = false
         web.scrollView.bounces = false
         web.scrollView.contentInsetAdjustmentBehavior = .never
+        let panGuard = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePanGuard(_:)))
+        panGuard.cancelsTouchesInView = false
+        panGuard.delaysTouchesBegan = false
+        panGuard.delaysTouchesEnded = false
+        panGuard.maximumNumberOfTouches = 2
+        panGuard.delegate = context.coordinator
+        web.addGestureRecognizer(panGuard)
+        context.coordinator.webView = web
+        context.coordinator.panGuard = panGuard
         controller.isReady = false
         controller.webView = web
 
@@ -266,9 +278,34 @@ struct Car3DWebView: UIViewRepresentable {
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "heroHost")
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, UIGestureRecognizerDelegate {
         let controller: Car3DController
+        weak var webView: WKWebView?
+        weak var panGuard: UIPanGestureRecognizer?
         init(controller: Car3DController) { self.controller = controller }
+
+        @objc func handlePanGuard(_ gesture: UIPanGestureRecognizer) {
+            // Claims pan gesture ownership over ancestor UIScrollView without cancelling WebKit touches.
+        }
+
+        private func isExternalScrollGesture(_ other: UIGestureRecognizer) -> Bool {
+            guard let web = webView, let otherView = other.view else { return false }
+            if otherView === web || otherView.isDescendant(of: web) { return false }
+            if let scroll = otherView as? UIScrollView, other === scroll.panGestureRecognizer {
+                return true
+            }
+            return other is UIPanGestureRecognizer
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === panGuard else { return false }
+            return !isExternalScrollGesture(otherGestureRecognizer)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === panGuard else { return false }
+            return isExternalScrollGesture(otherGestureRecognizer)
+        }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard let body = message.body as? [String: Any],

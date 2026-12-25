@@ -2,6 +2,7 @@ import Foundation
 import CoreBluetooth
 import Combine
 import Security
+import UIKit
 
 final class BleKeyManager: NSObject, ObservableObject {
     static let shared = BleKeyManager()
@@ -10,6 +11,8 @@ final class BleKeyManager: NSObject, ObservableObject {
     private static let writeUUID = CBUUID(string: "02362A10-CF3A-11E1-EFDE-0002A5D5C51B")
     private static let notifyUUID = CBUUID(string: "02362A11-CF3A-11E1-EFDE-0002A5D5C51B")
     private static let commandTTL: TimeInterval = 15
+    private static let minRssi: Int = -88
+    private static let cycleFireInterval: TimeInterval = 25
 
     @Published private(set) var currentStatus: String = "未连接"
     @Published private(set) var isReady: Bool = false
@@ -18,12 +21,18 @@ final class BleKeyManager: NSObject, ObservableObject {
     @Published private(set) var carAllLocked: Bool = false
     @Published private(set) var lastRssi: Int = 0
     @Published private(set) var activeVin: String = ""
+    @Published private(set) var protoVer: Int = 3
+    @Published private(set) var cycleFireActive: Bool = false
+    @Published private(set) var advHasServiceUUID: Bool? = nil
+    @Published private(set) var recentLogs: [String] = []
 
     private var doorMask: Int = 0
     private var windowMask: Int = 0
     private var trunkState: Int = -1
     private var hoodState: Int = -1
     private var engineState: Int = 0
+    private var eptReady: Int = 0
+    private var sunroofState: Int = 0
 
     var onCommandConfirmed: ((Int) -> Void)?
     var onStatusUpdated: (() -> Void)?
@@ -52,20 +61,26 @@ final class BleKeyManager: NSObject, ObservableObject {
     private var pendingCommand: Int = 0
     private var pendingAt: Date = .distantPast
     private var lastCommand: Int = 0
+    private var lastCommandIsSilent: Bool = false
     private var handshakeFailures: Int = 0
     private var lastPeSent: Int = -1
     private var peRetryCount: Int = 0
     private var stopped: Bool = true
+    private var isInBackground: Bool = false
     private var writeBusy: Bool = false
     private var writeQueue: [Data] = []
 
     private var reconnectWork: DispatchWorkItem?
     private var handshakeWork: DispatchWorkItem?
     private var peRetryWork: DispatchWorkItem?
+    private var cycleFireInitialWork: DispatchWorkItem?
     private var rssiTimer: Timer?
+    private var cycleFireTimer: Timer?
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     private override init() {
         super.init()
+        isInBackground = Thread.isMainThread ? (UIApplication.shared.applicationState == .background) : false
         central = CBCentralManager(
             delegate: self,
             queue: .main,
@@ -74,10 +89,38 @@ final class BleKeyManager: NSObject, ObservableObject {
                 CBCentralManagerOptionShowPowerAlertKey: true
             ]
         )
+        let bg = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleAppBackgrounded()
+        }
+        let fg = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleAppForegrounded()
+        }
+        lifecycleObservers = [bg, fg]
     }
 
     var isPassiveEnabled: Bool {
         UserDefaults.standard.bool(forKey: "passive_enabled")
+    }
+
+    var isCycleFireEnabled: Bool {
+        UserDefaults.standard.object(forKey: "ble_cycle_fire") as? Bool ?? true
+    }
+
+    func setCycleFireEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: "ble_cycle_fire")
+        if enabled {
+            scheduleCycleFireIfNeeded(immediateDelay: 1.5)
+        } else {
+            stopCycleFire()
+        }
     }
 
     func matchesVehicle(_ vin: String) -> Bool {
@@ -92,6 +135,18 @@ final class BleKeyManager: NSObject, ObservableObject {
         guard loadKey() else { return }
         stopped = false
         pendingCommand = 0
+        if sessionKey != nil && peripheral != nil {
+            if isPassiveEnabled {
+                if carProtoVer == 1 {
+                    updateStatus("已连 v1 蓝牙钥匙（不支持车端 0501 无感开关）")
+                } else if !peConfirmed {
+                    peRetryCount = 0
+                    sendPeSwitch(2)
+                }
+                scheduleCycleFireIfNeeded(immediateDelay: 1.5)
+            }
+            return
+        }
         if central.state == .poweredOn {
             startScanOrPendingConnect()
         } else {
@@ -102,6 +157,7 @@ final class BleKeyManager: NSObject, ObservableObject {
     func disconnect() {
         stopped = true
         pendingCommand = 0
+        stopCycleFire()
         if sessionKey != nil && peConfirmed {
             sendPeSwitch(0)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
@@ -113,11 +169,17 @@ final class BleKeyManager: NSObject, ObservableObject {
     }
 
     func sendCommand(_ command: Int) {
-        guard (1...7).contains(command) else { return }
+        guard (1...8).contains(command) else { return }
         guard loadKey() else { return }
+        if command == 8 {
+            if sessionKey != nil && peripheral != nil {
+                sendControl(8, silent: true)
+            }
+            return
+        }
         stopped = false
         if sessionKey != nil && peripheral != nil {
-            sendControl(command)
+            sendControl(command, silent: false)
         } else {
             pendingCommand = command
             pendingAt = Date()
@@ -171,9 +233,41 @@ final class BleKeyManager: NSObject, ObservableObject {
     private func startScanOrPendingConnect() {
         guard !stopped, peripheral == nil, key != nil, central.state == .poweredOn else { return }
         central.stopScan()
-        // Scan broadly in foreground so manufacturer-data-only vehicle ads match reliably.
-        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        if isInBackground {
+            // iOS suspends nil-service scans in background; switch to hardware-offloaded service-UUID scan.
+            central.scanForPeripherals(withServices: [Self.serviceUUID], options: nil)
+            appendLog("切换后台服务过滤扫描 (02362AF7)")
+        } else {
+            // Scan broadly in foreground so manufacturer-data-only vehicle ads match reliably.
+            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+            appendLog("开始前台广播扫描 (RSSI >= \(Self.minRssi) dBm)")
+        }
         updateStatus("正在寻找已绑定的车辆")
+    }
+
+    private func handleAppBackgrounded() {
+        isInBackground = true
+        if !stopped && peripheral == nil && key != nil && central.state == .poweredOn {
+            startScanOrPendingConnect()
+        }
+    }
+
+    private func handleAppForegrounded() {
+        isInBackground = false
+        if !stopped && peripheral == nil && key != nil && central.state == .poweredOn {
+            startScanOrPendingConnect()
+        }
+    }
+
+    private func appendLog(_ message: String) {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "HH:mm:ss"
+        let line = "[\(df.string(from: Date()))] \(message)"
+        recentLogs.append(line)
+        if recentLogs.count > 30 {
+            recentLogs.removeFirst(recentLogs.count - 30)
+        }
     }
 
     private func scheduleReconnect(after seconds: TimeInterval) {
@@ -192,6 +286,7 @@ final class BleKeyManager: NSObject, ObservableObject {
         reconnectWork?.cancel()
         handshakeWork?.cancel()
         peRetryWork?.cancel()
+        stopCycleFire()
         rssiTimer?.invalidate()
         rssiTimer = nil
         writeBusy = false
@@ -201,8 +296,11 @@ final class BleKeyManager: NSObject, ObservableObject {
         hasVehicleStatus = false
         peConfirmed = false
         lastCommand = 0
+        lastCommandIsSilent = false
         lastPeSent = -1
         peRetryCount = 0
+        eptReady = 0
+        sunroofState = 0
         writeChar = nil
         if let p = peripheral {
             p.delegate = nil
@@ -361,16 +459,26 @@ final class BleKeyManager: NSObject, ObservableObject {
                 peRetryCount = 0
                 lastPeSent = -1
                 handshakeWork?.cancel()
+                protoVer = carProtoVer
+                appendLog("DK1.5 认证成功 (v\(carProtoVer))")
                 updateStatus("蓝牙钥匙已就绪")
                 startRssiTimer()
                 sendPreSync()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                     guard let self = self, !self.stopped, self.sessionKey != nil, self.peripheral != nil else { return }
-                    self.sendPeSwitch(2)
+                    if self.carProtoVer == 1 {
+                        self.appendLog("协议 v1 跳过 0501 无感开关查询")
+                        if self.isPassiveEnabled {
+                            self.updateStatus("已连 v1 蓝牙钥匙（不支持车端 0501 无感开关）")
+                        }
+                    } else {
+                        self.sendPeSwitch(2)
+                    }
                 }
+                scheduleCycleFireIfNeeded(immediateDelay: 3.0)
                 if pendingCommand != 0 {
                     if Date().timeIntervalSince(pendingAt) <= Self.commandTTL {
-                        sendControl(pendingCommand)
+                        sendControl(pendingCommand, silent: false)
                     } else {
                         updateStatus("排队指令已过期，未发送")
                     }
@@ -378,16 +486,22 @@ final class BleKeyManager: NSObject, ObservableObject {
                 }
 
             case 0x0100:
-                if lastCommand != 0 {
+                if lastCommand != 0 && !lastCommandIsSilent {
                     updateStatus("车端已响应指令 \(lastCommand)，等待状态同步")
                 }
 
             case 0x0101:
                 guard let sk = sessionKey else { return }
                 _ = try Dk15Crypto.gcmDecrypt(key: sk, ciphertextAndTag: payload)
-                enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x2000, payload: Data([0xFF]), sequence: 0))
-                updateStatus("车端已确认指令 \(lastCommand)")
-                onCommandConfirmed?(lastCommand)
+                let ackCmd: UInt16 = carProtoVer == 2 ? 0xFFFE : 0x2000
+                enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: ackCmd, payload: Data([0xFF]), sequence: 0))
+                if lastCommandIsSilent {
+                    appendLog("车端已确认保活指令 (cmd=\(lastCommand))")
+                } else {
+                    appendLog("车端已确认控车指令 (cmd=\(lastCommand))")
+                    updateStatus("车端已确认指令 \(lastCommand)")
+                    onCommandConfirmed?(lastCommand)
+                }
 
             case 0x0102:
                 guard let sk = sessionKey else { return }
@@ -416,25 +530,27 @@ final class BleKeyManager: NSObject, ObservableObject {
     }
 
     private func sendPreSync() {
-        guard let sk = sessionKey else { return }
+        guard carProtoVer == 2 || carProtoVer == 3, let sk = sessionKey else { return }
         let seq = nextSequence()
         let time = UInt32(Date().timeIntervalSince1970)
         var data = Data([
             UInt8(seq >> 8), UInt8(seq & 0xFF),
             UInt8((time >> 24) & 0xFF), UInt8((time >> 16) & 0xFF),
             UInt8((time >> 8) & 0xFF), UInt8(time & 0xFF),
-            1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
+            1, 1, 0, UInt8(carProtoVer), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0
         ])
         if mobileId.count >= 8 {
             data.replaceSubrange(12..<20, with: mobileId.prefix(8))
         }
         if let enc = try? Dk15Crypto.gcmEncrypt(key: sk, plaintext: data) {
             enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x0109, payload: enc, sequence: seq))
+            appendLog("已发送 0109 时间同步 (v\(carProtoVer))")
         }
     }
 
-    private func sendControl(_ command: Int) {
-        guard let sk = sessionKey, peripheral != nil, (1...7).contains(command) else { return }
+    private func sendControl(_ command: Int, silent: Bool = false) {
+        guard let sk = sessionKey, peripheral != nil, (1...8).contains(command) else { return }
+        if silent && (writeBusy || !writeQueue.isEmpty) { return }
         let nonce = randomBytes(8)
         let ctr = controlCounter
         controlCounter &+= 1
@@ -447,17 +563,26 @@ final class BleKeyManager: NSObject, ObservableObject {
         data.append(UInt8(ctr & 0xFF))
         data.append(nonce)
         lastCommand = command
+        lastCommandIsSilent = silent
         if let enc = try? Dk15Crypto.gcmEncrypt(key: sk, plaintext: data) {
             enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x0100, payload: enc, sequence: nextSequence()))
-            updateStatus("已发送指令 \(command)，等待车端确认")
-        } else {
+            if silent {
+                appendLog("发送 CycleFire(8) 预启动保活")
+            } else {
+                appendLog("发送控车指令 cmd=\(command)")
+                updateStatus("已发送指令 \(command)，等待车端确认")
+            }
+        } else if !silent {
             updateStatus("指令加密失败，未发送")
         }
     }
 
     private func sendPeSwitch(_ value: UInt8) {
         peRetryWork?.cancel()
-        if carProtoVer == 1 { return }
+        if carProtoVer == 1 {
+            appendLog("v1 协议不支持 0501 无感开关")
+            return
+        }
         guard let sk = sessionKey else { return }
         if value == 1 && !isPassiveEnabled { return }
         lastPeSent = Int(value)
@@ -466,6 +591,7 @@ final class BleKeyManager: NSObject, ObservableObject {
             return
         }
         enqueueWrite(Dk15Crypto.frame(version: carProtoVer, command: 0x0501, payload: enc, sequence: nextSequence()))
+        appendLog("发送 0501 PE=\(value)")
         if value == 1 || value == 2 {
             let delay: TimeInterval = peRetryCount < 3 ? 3.5 : 6.0
             let work = DispatchWorkItem { [weak self] in
@@ -486,15 +612,18 @@ final class BleKeyManager: NSObject, ObservableObject {
         lastPeSent = -1
         let p = Data(payload)
         guard p.count >= 4, p[2] == 0x90, p[3] == 0x00 else {
+            appendLog("0501 响应异常 (\(p.hexString))")
             updateStatus("车端未确认无感进入设置")
             return
         }
         let on = p[1] == 1
         peConfirmed = on
+        appendLog("0501 响应 status=\(p[1]) (sent=\(sent))")
         if on {
             peRetryCount = 0
             peRetryWork?.cancel()
             updateStatus("无感进入已开启 · 由车辆判断靠近与离车")
+            scheduleCycleFireIfNeeded(immediateDelay: 1.5)
         } else {
             updateStatus("车端无感进入未开启")
             if sent == 2 && isPassiveEnabled {
@@ -522,11 +651,60 @@ final class BleKeyManager: NSObject, ObservableObject {
             | (((data[2] >> 6) & 3) != 0 ? 8 : 0)
         hoodState = Int((data[3] >> 2) & 3)
         trunkState = Int((data[3] >> 4) & 3)
+        sunroofState = Int(data[4] & 7)
+        eptReady = Int((data[4] >> 3) & 3)
         engineState = Int((data[4] >> 5) & 3)
         hasVehicleStatus = lockKnown
+        if engineState == 1 || engineState == 3 || eptReady == 1 {
+            stopCycleFire()
+        } else {
+            scheduleCycleFireIfNeeded()
+        }
         updateStatus(peConfirmed
             ? "无感进入已开启 · \(carAllLocked ? "已上锁" : "未完全上锁")"
             : "蓝牙已连接 · \(lockKnown ? (carAllLocked ? "已上锁" : "未完全上锁") : "锁止状态未知")")
+    }
+
+    private func scheduleCycleFireIfNeeded(immediateDelay: TimeInterval? = nil) {
+        guard !stopped, sessionKey != nil, peripheral != nil,
+              isPassiveEnabled, isCycleFireEnabled,
+              engineState != 1, engineState != 3, eptReady != 1 else {
+            stopCycleFire()
+            return
+        }
+        if let delay = immediateDelay {
+            cycleFireInitialWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, !self.stopped, self.sessionKey != nil, self.peripheral != nil,
+                      self.isPassiveEnabled, self.isCycleFireEnabled,
+                      self.engineState != 1, self.engineState != 3, self.eptReady != 1 else { return }
+                self.sendControl(8, silent: true)
+            }
+            cycleFireInitialWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        guard cycleFireTimer == nil else {
+            cycleFireActive = true
+            return
+        }
+        cycleFireActive = true
+        cycleFireTimer = Timer.scheduledTimer(withTimeInterval: Self.cycleFireInterval, repeats: true) { [weak self] _ in
+            guard let self = self, !self.stopped, self.sessionKey != nil, self.peripheral != nil,
+                  self.isPassiveEnabled, self.isCycleFireEnabled,
+                  self.engineState != 1, self.engineState != 3, self.eptReady != 1 else {
+                self?.stopCycleFire()
+                return
+            }
+            self.sendControl(8, silent: true)
+        }
+    }
+
+    private func stopCycleFire() {
+        cycleFireInitialWork?.cancel()
+        cycleFireInitialWork = nil
+        cycleFireTimer?.invalidate()
+        cycleFireTimer = nil
+        if cycleFireActive { cycleFireActive = false }
     }
 
     private func startRssiTimer() {
@@ -578,14 +756,21 @@ extension BleKeyManager: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard !stopped, peripheral == nil,
-              let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+        guard !stopped, peripheral == nil else { return }
+        let rssiVal = RSSI.intValue
+        if rssiVal != 127 && rssiVal < Self.minRssi { return }
+        guard let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
               let matched = Dk15Crypto.parseAdvertisement(mfgData: mfg, vin: vinBytes, txKey: txKey) else {
             return
         }
+        let uuids = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        let hasSvc = uuids.contains(Self.serviceUUID)
+        advHasServiceUUID = hasSvc
         radioRandom = matched.radioRandom
         carProtoVer = matched.protoVer
-        lastRssi = RSSI.intValue
+        protoVer = matched.protoVer
+        lastRssi = rssiVal == 127 ? 0 : rssiVal
+        appendLog("匹配车辆广播 v\(carProtoVer) rssi=\(rssiVal)dBm svcUUID=\(hasSvc ? "有" : "无")")
         if let dkId = key?.dkId, !dkId.isEmpty {
             UserDefaults.standard.set(p.identifier.uuidString, forKey: "ble_uuid_\(dkId)")
         }

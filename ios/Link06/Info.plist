@@ -31,6 +31,8 @@
 	<string>用于连接领克 06 蓝牙数字钥匙与无感进入控车</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>用于连接领克 06 蓝牙数字钥匙</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于在地图上实时显示手机位置并计算与车辆的距离</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

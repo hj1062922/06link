@@ -475,6 +475,27 @@ struct FullStatusSheet: View {
                     }
                 }
 
+                Section(header: Text("车辆位置")) {
+                    Button {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            model.activeSheet = .map
+                        }
+                    } label: {
+                        HStack {
+                            Label("查看车辆与手机实时地图", systemImage: "map.fill")
+                                .foregroundColor(model.accentColor)
+                            Spacer()
+                            Text(model.status.hasPosition ? "已定位" : "未定位")
+                                .font(.system(size: 12))
+                                .foregroundColor(model.status.hasPosition ? CockpitTheme.ok : CockpitTheme.muted)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(CockpitTheme.muted)
+                        }
+                    }
+                }
+
                 Section(header: Text("详细车况")) {
                     row("续航里程", model.status.distanceToEmpty.isEmpty ? "—" : "\(model.status.distanceToEmpty) km")
                     row("油量", fuelDisplayText)
@@ -532,6 +553,7 @@ struct BleKeySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var syncing = false
     @State private var showImporter = false
+    @State private var showLogs = false
 
     var body: some View {
         NavigationView {
@@ -543,7 +565,20 @@ struct BleKeySheet: View {
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("靠近解锁 / 离车上锁")
-                            Text("开启后连接车端 DK1.5 蓝牙钥匙并激活无感进入")
+                            Text("开启后连接车端 DK1.5 蓝牙钥匙并激活无感进入 (0x0501)")
+                                .font(.system(size: 12))
+                                .foregroundColor(CockpitTheme.sub)
+                        }
+                    }
+                    .tint(model.accentColor)
+
+                    Toggle(isOn: Binding(
+                        get: { model.cycleFireEnabled },
+                        set: { model.setCycleFireEnabled($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("一键启动预激活保活 (CycleFire)")
+                            Text("每 25 秒静默发送预启动指令 (cmd=8)，发动机启动后自动暂停")
                                 .font(.system(size: 12))
                                 .foregroundColor(CockpitTheme.sub)
                         }
@@ -555,12 +590,30 @@ struct BleKeySheet: View {
                         Spacer()
                         Text(model.ble.currentStatus)
                             .foregroundColor(model.ble.isReady ? CockpitTheme.ok : .white)
+                            .multilineTextAlignment(.trailing)
                     }
-                    if model.ble.isReady && model.ble.lastRssi != 0 {
+                    if model.ble.isReady {
                         HStack {
-                            Text("信号强度 RSSI").foregroundColor(CockpitTheme.sub)
+                            Text("车端协议 / PE 确认").foregroundColor(CockpitTheme.sub)
                             Spacer()
-                            Text("\(model.ble.lastRssi) dBm")
+                            Text("DK1.5 v\(model.ble.protoVer) · \(model.ble.peConfirmed ? "PE 已开" : "PE 未开")")
+                                .foregroundColor(model.ble.peConfirmed ? CockpitTheme.ok : CockpitTheme.warn)
+                        }
+                        if model.ble.lastRssi != 0 {
+                            HStack {
+                                Text("信号强度 RSSI").foregroundColor(CockpitTheme.sub)
+                                Spacer()
+                                Text("\(model.ble.lastRssi) dBm")
+                            }
+                        }
+                    }
+                    if let hasSvc = model.ble.advHasServiceUUID {
+                        HStack {
+                            Text("iOS 息屏后台唤醒").foregroundColor(CockpitTheme.sub)
+                            Spacer()
+                            Text(hasSvc ? "车端广播含服务 UUID" : "仅厂商广播，需前台或已连")
+                                .font(.system(size: 12))
+                                .foregroundColor(hasSvc ? CockpitTheme.ok : CockpitTheme.warn)
                         }
                     }
                 }
@@ -607,8 +660,23 @@ struct BleKeySheet: View {
                         Button("立即重新扫描连接") { model.ble.connect(force: true) }
                         Button("蓝牙解锁 (cmd=2)") { model.ble.sendCommand(2) }
                         Button("蓝牙锁车 (cmd=1)") { model.ble.sendCommand(1) }
-                        Button("蓝牙尾门 (cmd=3)") { model.ble.sendCommand(3) }
-                        Button("蓝牙寻车 (cmd=4)") { model.ble.sendCommand(4) }
+                        Button("蓝牙开尾门 (cmd=6)") { model.ble.sendCommand(6) }
+                        Button("蓝牙关尾门 (cmd=5)") { model.ble.sendCommand(5) }
+                        Button("蓝牙寻车 (cmd=7)") { model.ble.sendCommand(7) }
+                        Button("蓝牙一键关窗 (cmd=3)") { model.ble.sendCommand(3) }
+                    }
+                }
+
+                if !model.ble.recentLogs.isEmpty {
+                    Section {
+                        DisclosureGroup("蓝牙诊断日志 (\(model.ble.recentLogs.count))", isExpanded: $showLogs) {
+                            ForEach(Array(model.ble.recentLogs.reversed().enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(CockpitTheme.sub)
+                                    .textSelection(.enabled)
+                            }
+                        }
                     }
                 }
             }
@@ -744,24 +812,56 @@ struct TripsSheet: View {
                         .foregroundColor(CockpitTheme.sub)
                 }
                 ForEach(model.trips) { trip in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
                             Text(formatDate(trip.startTime))
                                 .font(.system(size: 13, weight: .semibold))
                             Spacer()
-                            Text(trip.distance.isNaN ? "—" : String(format: "%.1f km", trip.distance))
+                            if let rate = trip.fuelPer100Km {
+                                Text(String(format: "%.1f L/100km", rate))
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .foregroundColor(CockpitTheme.warn)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(CockpitTheme.warn.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                            Text(trip.distance.isFinite ? String(format: "%.1f km", trip.distance) : "—")
                                 .font(.system(size: 15, weight: .bold, design: .rounded))
                                 .foregroundColor(model.accentColor)
                         }
-                        if !trip.startAddress.isEmpty || !trip.endAddress.isEmpty {
-                            Text("\(trip.startAddress.isEmpty ? "起点" : trip.startAddress) → \(trip.endAddress.isEmpty ? "终点" : trip.endAddress)")
-                                .font(.system(size: 12))
-                                .foregroundColor(CockpitTheme.sub)
-                                .lineLimit(2)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(CockpitTheme.ok)
+                                    .frame(width: 7, height: 7)
+                                Text(tripPointText(addr: trip.startAddress, hasCoord: trip.hasStartCoord, fallback: "起点未上报"))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(trip.startAddress.isEmpty ? CockpitTheme.muted : .white.opacity(0.9))
+                                    .lineLimit(1)
+                            }
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(CockpitTheme.warn)
+                                    .frame(width: 7, height: 7)
+                                Text(tripPointText(addr: trip.endAddress, hasCoord: trip.hasEndCoord, fallback: "终点未上报"))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(trip.endAddress.isEmpty ? CockpitTheme.muted : .white.opacity(0.9))
+                                    .lineLimit(1)
+                            }
                         }
+
                         HStack(spacing: 12) {
-                            if !trip.fuel.isNaN { Text(String(format: "油耗 %.1f L", trip.fuel)) }
-                            if !trip.averageSpeed.isNaN { Text(String(format: "均速 %.0f km/h", trip.averageSpeed)) }
+                            if let totalFuel = trip.totalFuelLiters {
+                                Text(String(format: "耗油 %.1f L", totalFuel))
+                            }
+                            if trip.electric.isFinite && trip.electric > 0 {
+                                Text(String(format: "电耗 %.1f kWh", trip.electric))
+                            }
+                            if trip.averageSpeed.isFinite && trip.averageSpeed > 0 {
+                                Text(String(format: "均速 %.0f km/h", trip.averageSpeed))
+                            }
                             if trip.endTime > trip.startTime {
                                 Text("\(max(1, (trip.endTime - trip.startTime) / 60000)) 分钟")
                             }
@@ -792,6 +892,11 @@ struct TripsSheet: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func tripPointText(addr: String, hasCoord: Bool, fallback: String) -> String {
+        if !addr.isEmpty { return addr }
+        return hasCoord ? "正在解析地址…" : fallback
     }
 
     private func formatDate(_ ms: Int64) -> String {

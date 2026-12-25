@@ -27,19 +27,23 @@ final class ProtocolSelfTests: XCTestCase {
         let tag = try Dk15Crypto.broadcastTag(communicationKey: txKey, radioRandom: rand8)
         let vin = Dk15Crypto.vinBytes("L6T79T2E5PN000123")
 
-        // v1 and v3 frames + CRC tamper rejection
+        // v1, v2, and v3 frames + CRC tamper rejection
         let f1 = Dk15Crypto.frame(version: 1, command: 0x0001, payload: Data([1, 2, 3]), sequence: 7)
+        let f2 = Dk15Crypto.frame(version: 2, command: 0x0109, payload: Data([1, 2]), sequence: 8)
         let f3 = Dk15Crypto.frame(version: 3, command: 0x0501, payload: Data([1]), sequence: 9)
         XCTAssertTrue(Dk15Crypto.validFrame(f1))
+        XCTAssertTrue(Dk15Crypto.validFrame(f2))
         XCTAssertTrue(Dk15Crypto.validFrame(f3))
+        XCTAssertEqual(f1[1], 1)
+        XCTAssertEqual(f2[1], 2)
+        XCTAssertEqual(f3[1], 3)
         var tampered = f3
         tampered[tampered.count - 1] ^= 0xFF
         XCTAssertFalse(Dk15Crypto.validFrame(tampered))
 
-        // Build 19-byte raw payload (Android) and 21-byte CoreBluetooth payload (2-byte company ID + 19-byte)
+        // Official 19-byte raw payload: tboxVersion at payload[0]
         var raw19 = Data(count: 19)
-        raw19[0] = 0
-        raw19[1] = 1 // protoVer = 1
+        raw19[0] = 2 // official DkBleMatcher15 bqData[6] -> v2
         raw19[5] = vin[15]
         raw19[6] = vin[16]
         raw19.replaceSubrange(7..<11, with: tag)
@@ -47,14 +51,33 @@ final class ProtocolSelfTests: XCTestCase {
 
         let matched19 = try XCTUnwrap(Dk15Crypto.parseAdvertisement(mfgData: raw19, vin: vin, txKey: txKey))
         XCTAssertEqual(matched19.radioRandom, rand8)
-        XCTAssertEqual(matched19.protoVer, 1)
+        XCTAssertEqual(matched19.protoVer, 2)
 
+        // Legacy [0, 1] layout fallback
+        var legacy19 = raw19
+        legacy19[0] = 0
+        legacy19[1] = 1
+        let matchedLegacy = try XCTUnwrap(Dk15Crypto.parseAdvertisement(mfgData: legacy19, vin: vin, txKey: txKey))
+        XCTAssertEqual(matchedLegacy.protoVer, 1)
+
+        // 21-byte CoreBluetooth payload (2-byte company ID + 19-byte): tboxVersion at payload[0] (raw[2])
         var ios21 = Data([0x4C, 0x00]) + raw19
-        ios21[2] = 0
-        ios21[3] = 3 // protoVer = 3
+        ios21[2] = 3
         let matched21 = try XCTUnwrap(Dk15Crypto.parseAdvertisement(mfgData: ios21, vin: vin, txKey: txKey))
         XCTAssertEqual(matched21.radioRandom, rand8)
         XCTAssertEqual(matched21.protoVer, 3)
+
+        // 25-byte CoreBluetooth payload (2-byte company ID + 23-byte): tboxVersion at payload[4] (raw[6])
+        var raw23 = Data(count: 23)
+        raw23[4] = 1 // official bqData[6] -> v1
+        raw23[9] = vin[15]
+        raw23[10] = vin[16]
+        raw23.replaceSubrange(11..<15, with: tag)
+        raw23.replaceSubrange(15..<23, with: rand8)
+        let ios25 = Data([0x4C, 0x00]) + raw23
+        let matched25 = try XCTUnwrap(Dk15Crypto.parseAdvertisement(mfgData: ios25, vin: vin, txKey: txKey))
+        XCTAssertEqual(matched25.radioRandom, rand8)
+        XCTAssertEqual(matched25.protoVer, 1)
 
         // Wrong VIN tail must reject
         var bad = ios21
@@ -155,5 +178,79 @@ final class ProtocolSelfTests: XCTestCase {
         )
         XCTAssertTrue(validKey.isValid)
         XCTAssertFalse(KeyProfile(vin: "SHORT", mobileId: "", txKey: "", idKey: "", digitalKey: "").isValid)
+    }
+
+    func testCoordTransformAndTripParsing() throws {
+        // Hangzhou WGS-84 <-> GCJ-02 round-trip accuracy (< 1e-6 deg ~ 0.1m)
+        let wgsLat = 30.27415
+        let wgsLon = 120.15515
+        let gcj = CoordTransform.wgs84ToGcj02(lat: wgsLat, lon: wgsLon)
+        XCTAssertGreaterThan(abs(gcj.lon - wgsLon), 0.002)
+        let back = CoordTransform.gcj02ToWgs84(lat: gcj.lat, lon: gcj.lon)
+        XCTAssertEqual(back.lat, wgsLat, accuracy: 1e-6)
+        XCTAssertEqual(back.lon, wgsLon, accuracy: 1e-6)
+
+        // Outside China must pass through unchanged
+        let nyc = CoordTransform.wgs84ToGcj02(lat: 40.7128, lon: -74.0060)
+        XCTAssertEqual(nyc.lat, 40.7128, accuracy: 1e-9)
+        XCTAssertEqual(nyc.lon, -74.0060, accuracy: 1e-9)
+
+        // Milli-arcsecond TSP coordinate parsing (/ 3_600_000.0) & zero rejection
+        let parsed = try XCTUnwrap(CoordTransform.parseCoordDict([
+            "latitude": 108_986_940,
+            "longitude": 432_558_540,
+            "marsCoordinates": false
+        ]))
+        XCTAssertEqual(parsed.lat, 30.27415, accuracy: 1e-5)
+        XCTAssertEqual(parsed.lon, 120.15515, accuracy: 1e-5)
+        XCTAssertFalse(parsed.isMars)
+        XCTAssertNil(CoordTransform.parseCoordDict(["latitude": 0, "longitude": 0]))
+        XCTAssertNil(CoordTransform.parseCoordDict(["latitude": 99.0, "longitude": 120.0]))
+        XCTAssertEqual(CoordTransform.formatDistance(350), "350 m")
+        XCTAssertEqual(CoordTransform.formatDistance(2450), "2.5 km")
+
+        // Trip parsing: CarShare 2.0 returns L/100km directly + trackpoints endpoints
+        let itemV2: [String: Any] = [
+            "tripId": "t1",
+            "startTime": 1_700_000_000_000,
+            "endTime": 1_700_001_800_000,
+            "traveledDistance": "25.0",
+            "avgSpeed": "50.0",
+            "fuelConsumption": "7.6",
+            "trackpoints": [
+                ["position": ["latitude": 108_986_940, "longitude": 432_558_540, "marsCoordinates": false]],
+                ["position": ["latitude": 109_050_000, "longitude": 432_620_000, "marsCoordinates": false]]
+            ]
+        ]
+        let tripV2 = LynkCloudClient.parseTripItem(itemV2, isCarShare20: true)
+        XCTAssertEqual(try XCTUnwrap(tripV2.fuelPer100Km), 7.6, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(tripV2.totalFuelLiters), 1.9, accuracy: 1e-6)
+        XCTAssertTrue(tripV2.hasStartCoord)
+        XCTAssertTrue(tripV2.hasEndCoord)
+        XCTAssertEqual(try XCTUnwrap(tripV2.startLat), 30.27415, accuracy: 1e-5)
+
+        // Trip parsing: V1 returns total fuel (L) -> compute L/100km
+        let itemV1: [String: Any] = [
+            "tripId": "t2",
+            "startTime": 1_700_000_000,
+            "endTime": 1_700_001_200,
+            "traveledDistance": "30.0",
+            "fuelConsumption": "2.1",
+            "tripStartAddr": "文三路",
+            "tripEndAddr": "西溪园区"
+        ]
+        let tripV1 = LynkCloudClient.parseTripItem(itemV1, isCarShare20: false)
+        XCTAssertEqual(try XCTUnwrap(tripV1.fuelPer100Km), 7.0, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(tripV1.totalFuelLiters), 2.1, accuracy: 1e-6)
+        XCTAssertEqual(tripV1.startAddress, "文三路")
+        XCTAssertEqual(tripV1.endAddress, "西溪园区")
+
+        // Negative sentinel & tiny-distance guards
+        let tripZero = LynkCloudClient.parseTripItem(["traveledDistance": "0.1", "fuelConsumption": "0.5"], isCarShare20: false)
+        XCTAssertNil(tripZero.fuelPer100Km)
+        XCTAssertEqual(try XCTUnwrap(tripZero.totalFuelLiters), 0.5, accuracy: 1e-6)
+        let tripNeg = LynkCloudClient.parseTripItem(["traveledDistance": "10", "fuelConsumption": "-1"], isCarShare20: true)
+        XCTAssertNil(tripNeg.fuelPer100Km)
+        XCTAssertNil(tripNeg.totalFuelLiters)
     }
 }

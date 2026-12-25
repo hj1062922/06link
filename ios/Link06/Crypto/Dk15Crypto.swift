@@ -20,7 +20,7 @@ enum Dk15Crypto {
         let size = UInt16(payload.count + 8)
         var result = Data(capacity: Int(size) + 2)
         result.append(0xFE)
-        result.append(version == 1 ? 1 : 3)
+        result.append(UInt8((1...3).contains(version) ? version : 3))
         result.append(UInt8(size >> 8))
         result.append(UInt8(size & 0xFF))
         result.append(UInt8(command >> 8))
@@ -202,7 +202,19 @@ enum Dk15Crypto {
               expected == tag else {
             return nil
         }
-        let protoVer = (payload[0] == 0 && payload[1] == 1) ? 1 : 3
+        // Official DkBleMatcher15 reads tboxVersion from bqData[6], which maps to payload[offset - 5]
+        // (payload[0] for 19-byte mfg payload, payload[4] for 23-byte mfg payload).
+        // Fall back to payload[offset - 4] when the high byte is 0 for legacy [0, ver] layouts.
+        let tboxByte = Int(payload[offset - 5])
+        let altByte = Int(payload[offset - 4])
+        let protoVer: Int
+        if (1...3).contains(tboxByte) {
+            protoVer = tboxByte
+        } else if tboxByte == 0 && (1...3).contains(altByte) {
+            protoVer = altByte
+        } else {
+            protoVer = 3
+        }
         return (random, protoVer)
     }
 }

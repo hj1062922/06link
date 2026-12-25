@@ -62,6 +62,7 @@ struct HomeView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 8) {
+                headerIconButton("map") { model.activeSheet = .map }
                 headerIconButton("paintpalette") { model.activeSheet = .appearance }
                 headerIconButton("point.topleft.down.curvedto.point.bottomright.up") {
                     model.activeSheet = .trips
@@ -145,7 +146,7 @@ struct HomeView: View {
             Car3DWebView(controller: car3d)
                 .opacity(car3d.isReady ? 1 : 0)
                 .animation(.easeOut(duration: 0.3), value: car3d.isReady)
-                .frame(height: 256)
+                .frame(height: 266)
 
             VStack {
                 Spacer()
@@ -172,6 +173,7 @@ struct HomeView: View {
                 }
                 .padding(.bottom, 4)
             }
+            .allowsHitTesting(false)
         }
         .frame(height: 266)
     }
@@ -421,6 +423,7 @@ struct HomeView: View {
         case .trips: TripsSheet()
         case .settings: SettingsSheet()
         case .engine: EngineSheet()
+        case .map: VehicleMapSheet()
         }
     }
 }

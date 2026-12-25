@@ -23,6 +23,7 @@ enum ActiveSheet: Identifiable {
     case trips
     case settings
     case engine
+    case map
 
     var id: Int {
         switch self {
@@ -35,6 +36,7 @@ enum ActiveSheet: Identifiable {
         case .trips: return 7
         case .settings: return 8
         case .engine: return 9
+        case .map: return 10
         }
     }
 }
@@ -77,6 +79,7 @@ final class AppModel: ObservableObject {
     @Published var isSendingControl: Bool = false
     @Published var toastMessage: String?
     @Published var passiveEnabled: Bool = UserDefaults.standard.bool(forKey: "passive_enabled")
+    @Published var cycleFireEnabled: Bool = UserDefaults.standard.object(forKey: "ble_cycle_fire") as? Bool ?? true
     @Published var holdSafety: Bool = UserDefaults.standard.object(forKey: "hold_safety") as? Bool ?? true
     @Published var paintName: String = UserDefaults.standard.string(forKey: "paint_name") ?? "极光绿"
     @Published var plateText: String = UserDefaults.standard.string(forKey: "plate_text") ?? ""
@@ -95,6 +98,8 @@ final class AppModel: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var toastWork: DispatchWorkItem?
+    private var tripGeocodeCache: [String: String] = [:]
+    private var tripGeocodeTask: Task<Void, Never>?
 
     init() {
         car3d.paint = paintName
@@ -119,7 +124,7 @@ final class AppModel: ObservableObject {
                 guard let self = self else { return }
                 if cmd == 1 { self.car3d.playLock(true) }
                 else if cmd == 2 { self.car3d.playLock(false) }
-                else if cmd == 4 { self.car3d.playFind() }
+                else if cmd == 7 { self.car3d.playFind() }
                 self.showToast("蓝牙控车已确认")
             }
         }
@@ -215,6 +220,12 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setCycleFireEnabled(_ enabled: Bool) {
+        cycleFireEnabled = enabled
+        ble.setCycleFireEnabled(enabled)
+        showToast(enabled ? "已开启无感一键启动保活" : "已关闭无感启动保活")
+    }
+
     func reloadSessionState() {
         session = KeychainStore.loadSession()
         vehicles = LynkCloudClient.shared.cachedVehicles()
@@ -295,8 +306,11 @@ final class AppModel: ObservableObject {
             switch action {
             case "lock": bleCmd = 1
             case "unlock": bleCmd = 2
-            case "trunk_open", "trunk_close": bleCmd = 3
-            case "find_light", "find_horn", "find_horn_light": bleCmd = 4
+            case "win_close": bleCmd = 3
+            case "win_open": bleCmd = 4
+            case "trunk_close": bleCmd = 5
+            case "trunk_open": bleCmd = 6
+            case "find_light", "find_horn", "find_horn_light": bleCmd = 7
             default: bleCmd = nil
             }
             if let cmd = bleCmd {
@@ -404,8 +418,76 @@ final class AppModel: ObservableObject {
             if reset { trips = page.records } else { trips.append(contentsOf: page.records) }
             tripPage = page.page
             tripsHasMore = page.hasMore
+            resolveTripAddresses()
         } catch {
             showToast("加载行程失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func resolveTripAddresses() {
+        tripGeocodeTask?.cancel()
+        applyCachedTripAddresses()
+
+        var seen = Set<String>()
+        var pending: [(key: String, lat: Double, lon: Double, isMars: Bool)] = []
+        for trip in trips {
+            if trip.startAddress.isEmpty, let lat = trip.startLat, let lon = trip.startLon {
+                let key = CoordTransform.cacheKey(lat: lat, lon: lon, isMars: trip.startMars)
+                if tripGeocodeCache[key] == nil, seen.insert(key).inserted {
+                    pending.append((key, lat, lon, trip.startMars))
+                }
+            }
+            if trip.endAddress.isEmpty, let lat = trip.endLat, let lon = trip.endLon {
+                let key = CoordTransform.cacheKey(lat: lat, lon: lon, isMars: trip.endMars)
+                if tripGeocodeCache[key] == nil, seen.insert(key).inserted {
+                    pending.append((key, lat, lon, trip.endMars))
+                }
+            }
+        }
+        guard !pending.isEmpty else { return }
+
+        tripGeocodeTask = Task { @MainActor [weak self] in
+            for (idx, item) in pending.enumerated() {
+                if Task.isCancelled { return }
+                if idx > 0 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                if Task.isCancelled { return }
+                if let addr = await CoordTransform.reverseGeocode(
+                    lat: item.lat,
+                    lon: item.lon,
+                    isMars: item.isMars,
+                    includeAdmin: false
+                ), !addr.isEmpty {
+                    guard let self = self, !Task.isCancelled else { return }
+                    self.tripGeocodeCache[item.key] = addr
+                    self.applyCachedTripAddresses()
+                }
+            }
+        }
+    }
+
+    private func applyCachedTripAddresses() {
+        var changed = false
+        var updated = trips
+        for i in updated.indices {
+            if updated[i].startAddress.isEmpty, let lat = updated[i].startLat, let lon = updated[i].startLon {
+                let key = CoordTransform.cacheKey(lat: lat, lon: lon, isMars: updated[i].startMars)
+                if let addr = tripGeocodeCache[key] {
+                    updated[i].startAddress = addr
+                    changed = true
+                }
+            }
+            if updated[i].endAddress.isEmpty, let lat = updated[i].endLat, let lon = updated[i].endLon {
+                let key = CoordTransform.cacheKey(lat: lat, lon: lon, isMars: updated[i].endMars)
+                if let addr = tripGeocodeCache[key] {
+                    updated[i].endAddress = addr
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            trips = updated
         }
     }
 
@@ -434,7 +516,7 @@ final class AppModel: ObservableObject {
             if !status.distanceToService.isEmpty { return ("\(status.distanceToService) km", issues["svc"] != nil) }
             return ("—", issues["svc"] != nil)
         case "avg_fuel":
-            return (status.avgFuel.isEmpty ? "—" : "\(status.avgFuel) L", false)
+            return (status.avgFuel.isEmpty ? "—" : "\(status.avgFuel) L/100km", false)
         case "coolant":
             return (status.coolantTemp.isEmpty ? "—" : "\(status.coolantTemp)°C", issues["coolant"] != nil)
         default:
