@@ -138,6 +138,10 @@ final class AppModel: ObservableObject {
 
     var accentColor: Color { currentPaint.accentColor }
 
+    var effectiveVin: String {
+        !session.vin.isEmpty ? session.vin : keyProfile.vin
+    }
+
     var currentVehicle: VehicleInfo? {
         vehicles.first(where: { $0.vin == session.vin }) ?? vehicles.first
     }
@@ -261,30 +265,32 @@ final class AppModel: ObservableObject {
             if !silent { activeSheet = .login }
             return
         }
+        if silent && session.kickedOut { return }
         if isRefreshing { return }
         isRefreshing = true
         defer { isRefreshing = false }
         do {
             let fresh = try await LynkCloudClient.shared.getVehicleStatus(vin: session.vin)
+            session = KeychainStore.loadSession()
             status = fresh
             mergeBleSnapshot()
             car3d.update(status: status, animateLock: true)
             if !silent { showToast("车况已刷新") }
         } catch {
+            session = KeychainStore.loadSession()
             if !silent { showToast("刷新失败：\(error.localizedDescription)") }
         }
     }
 
     func mergeBleSnapshot() {
-        if ble.matchesVehicle(session.vin), let merged = ble.applySnapshot(to: status) {
+        if ble.matchesVehicle(effectiveVin), let merged = ble.applySnapshot(to: status) {
             status = merged
             car3d.update(status: status, animateLock: true)
         }
     }
 
     func performControl(_ action: String, preferBle: Bool = true) {
-        let vin = session.vin
-        if preferBle && ble.matchesVehicle(vin) {
+        if preferBle && ble.matchesVehicle(effectiveVin) {
             let bleCmd: Int?
             switch action {
             case "lock": bleCmd = 1
@@ -302,6 +308,10 @@ final class AppModel: ObservableObject {
         guard session.isLoggedIn else {
             activeSheet = .login
             showToast("请先登录领克账号")
+            return
+        }
+        if isSendingControl {
+            showToast("上一条指令正在发送…")
             return
         }
         Task {
@@ -357,8 +367,16 @@ final class AppModel: ObservableObject {
             let mobileId = (json["mobileId"] as? String) ?? (json["phoneId"] as? String) ?? ""
             let txKey = (json["txKey"] as? String) ?? (json["communicateKey"] as? String) ?? ""
             let idKey = (json["idKey"] as? String) ?? (json["identityKey"] as? String) ?? ""
-            let dk = (json["digitalKey"] as? String) ?? (json["dkHex"] as? String) ?? ""
-            let profile = KeyProfile(vin: vin, mobileId: mobileId, txKey: txKey, idKey: idKey, digitalKey: dk)
+            let rawDk = (json["digitalKey"] as? String) ?? (json["dkHex"] as? String) ?? ""
+            let dkHex: String
+            if KeyProfile.cleanHex(rawDk).count == 298 {
+                dkHex = rawDk
+            } else if let decoded = Data(base64Encoded: rawDk, options: .ignoreUnknownCharacters), decoded.count == 149 {
+                dkHex = decoded.hexString
+            } else {
+                dkHex = rawDk
+            }
+            let profile = KeyProfile(vin: vin, mobileId: mobileId, txKey: txKey, idKey: idKey, digitalKey: dkHex)
             try KeychainStore.saveKeyProfile(profile)
             keyProfile = profile
             showToast("蓝牙钥匙导入成功")
@@ -401,7 +419,7 @@ final class AppModel: ObservableObject {
             let v = !status.fuelLevelPct.isEmpty ? "\(status.fuelLevelPct)%" : (!status.fuelLevel.isEmpty ? "\(status.fuelLevel) L" : "—")
             return (v, issues["fuel"] != nil)
         case "odo":
-            if let d = Double(status.odometer) { return ("\(Int(d.rounded())) km", false) }
+            if let d = Double(status.odometer), let n = LynkCloudClient.safeRoundInt(d) { return ("\(n) km", false) }
             return (status.odometer.isEmpty ? "—" : "\(status.odometer) km", false)
         case "int_temp":
             return (status.interiorTemp.isEmpty ? "—" : "\(status.interiorTemp)°C", false)

@@ -56,6 +56,7 @@ final class BleKeyManager: NSObject, ObservableObject {
     private var lastPeSent: Int = -1
     private var peRetryCount: Int = 0
     private var stopped: Bool = true
+    private var writeBusy: Bool = false
     private var writeQueue: [Data] = []
 
     private var reconnectWork: DispatchWorkItem?
@@ -83,8 +84,8 @@ final class BleKeyManager: NSObject, ObservableObject {
         isReady && !vin.isEmpty && vin.caseInsensitiveCompare(activeVin) == .orderedSame
     }
 
-    func connect() {
-        guard isPassiveEnabled else {
+    func connect(force: Bool = false) {
+        guard force || isPassiveEnabled else {
             stopCleanly("未启用蓝牙钥匙")
             return
         }
@@ -193,6 +194,7 @@ final class BleKeyManager: NSObject, ObservableObject {
         peRetryWork?.cancel()
         rssiTimer?.invalidate()
         rssiTimer = nil
+        writeBusy = false
         writeQueue.removeAll()
         sessionKey = nil
         isReady = false
@@ -236,24 +238,35 @@ final class BleKeyManager: NSObject, ObservableObject {
 
     private func flushWrites() {
         guard let p = peripheral, let ch = writeChar else { return }
-        let useNoResp = ch.properties.contains(.writeWithoutResponse)
+        let supportsNoResp = ch.properties.contains(.writeWithoutResponse)
+        let supportsWithResp = ch.properties.contains(.write)
+        let maxNoResp = supportsNoResp ? p.maximumWriteValueLength(for: .withoutResponse) : 0
         while !writeQueue.isEmpty {
-            if useNoResp && !p.canSendWriteWithoutResponse {
+            let nextLen = writeQueue[0].count
+            let useNoResp = supportsNoResp && (nextLen <= maxNoResp || !supportsWithResp)
+            if useNoResp {
+                if !p.canSendWriteWithoutResponse { return }
+                let packet = writeQueue.removeFirst()
+                p.writeValue(packet, for: ch, type: .withoutResponse)
+            } else {
+                if writeBusy { return }
+                writeBusy = true
+                let packet = writeQueue.removeFirst()
+                p.writeValue(packet, for: ch, type: .withResponse)
                 return
             }
-            let packet = writeQueue.removeFirst()
-            p.writeValue(packet, for: ch, type: useNoResp ? .withoutResponse : .withResponse)
-            if !useNoResp { return }
         }
     }
 
     // MARK: - DK1.5 Handshake & Protocol
 
     private func beginHandshake() {
-        guard let p = peripheral, writeChar != nil else { return }
-        let mtu = p.maximumWriteValueLength(for: .withoutResponse)
-        if mtu < 80 {
-            updateStatus("车辆蓝牙 MTU 不足 (\(mtu))")
+        guard let p = peripheral, let ch = writeChar else { return }
+        let maxNoResp = ch.properties.contains(.writeWithoutResponse) ? p.maximumWriteValueLength(for: .withoutResponse) : 0
+        let maxWithResp = ch.properties.contains(.write) ? p.maximumWriteValueLength(for: .withResponse) : 0
+        let maxLen = max(maxNoResp, maxWithResp)
+        if maxLen < 60 {
+            updateStatus("车辆蓝牙 MTU 不足 (\(maxLen))")
             closePeripheral()
             scheduleReconnect(after: 3)
             return
@@ -533,13 +546,15 @@ final class BleKeyManager: NSObject, ObservableObject {
 
 extension BleKeyManager: CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-           let p = peripherals.first {
-            if loadKey() {
-                stopped = false
-                peripheral = p
-                p.delegate = self
+        // Cold-restored peripherals lack a fresh radioRandom needed for DK1.5 handshake;
+        // cancel stale connections so poweredOn performs a clean scan and handshake.
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
+            for p in peripherals {
+                central.cancelPeripheralConnection(p)
             }
+        }
+        if isPassiveEnabled && loadKey() {
+            stopped = false
         }
     }
 
@@ -645,6 +660,7 @@ extension BleKeyManager: CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        writeBusy = false
         if error != nil {
             updateStatus("蓝牙写入失败，未重复发送")
             closePeripheral()

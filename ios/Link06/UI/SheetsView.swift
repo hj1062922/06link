@@ -88,7 +88,8 @@ struct LoginSheet: View {
                             showCaptcha = false
                             sendSmsAfterCaptcha(lot: lot, output: out, pass: pass, gen: gen)
                         },
-                        onCancel: { showCaptcha = false }
+                        onCancel: { showCaptcha = false },
+                        onError: { msg in errorMsg = msg }
                     )
                 }
             }
@@ -476,8 +477,8 @@ struct FullStatusSheet: View {
 
                 Section(header: Text("详细车况")) {
                     row("续航里程", model.status.distanceToEmpty.isEmpty ? "—" : "\(model.status.distanceToEmpty) km")
-                    row("油量", !model.status.fuelLevelPct.isEmpty ? "\(model.status.fuelLevelPct)% (\(model.status.fuelLevel) L)" : (model.status.fuelLevel.isEmpty ? "—" : "\(model.status.fuelLevel) L"))
-                    row("总里程", model.status.odometer.isEmpty ? "—" : "\(model.status.odometer) km")
+                    row("油量", fuelDisplayText)
+                    row("总里程", odometerDisplayText)
                     row("车内 / 车外温度", "\(model.status.interiorTemp.isEmpty ? "—" : model.status.interiorTemp + "°C") / \(model.status.exteriorTemp.isEmpty ? "—" : model.status.exteriorTemp + "°C")")
                     row("蓄电池电压", model.status.batteryVoltage.isEmpty ? "—" : "\(model.status.batteryVoltage) V")
                     row("平均油耗", model.status.avgFuel.isEmpty ? "—" : "\(model.status.avgFuel) L/100km")
@@ -496,6 +497,22 @@ struct FullStatusSheet: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var fuelDisplayText: String {
+        if !model.status.fuelLevelPct.isEmpty {
+            return model.status.fuelLevel.isEmpty
+                ? "\(model.status.fuelLevelPct)%"
+                : "\(model.status.fuelLevelPct)% (\(model.status.fuelLevel) L)"
+        }
+        return model.status.fuelLevel.isEmpty ? "—" : "\(model.status.fuelLevel) L"
+    }
+
+    private var odometerDisplayText: String {
+        if let d = Double(model.status.odometer), let n = LynkCloudClient.safeRoundInt(d) {
+            return "\(n) km"
+        }
+        return model.status.odometer.isEmpty ? "—" : "\(model.status.odometer) km"
     }
 
     private func row(_ title: String, _ value: String) -> some View {
@@ -587,9 +604,10 @@ struct BleKeySheet: View {
 
                 if model.keyProfile.isValid {
                     Section(header: Text("蓝牙直连操作")) {
-                        Button("立即重新扫描连接") { model.ble.connect() }
+                        Button("立即重新扫描连接") { model.ble.connect(force: true) }
                         Button("蓝牙解锁 (cmd=2)") { model.ble.sendCommand(2) }
                         Button("蓝牙锁车 (cmd=1)") { model.ble.sendCommand(1) }
+                        Button("蓝牙尾门 (cmd=3)") { model.ble.sendCommand(3) }
                         Button("蓝牙寻车 (cmd=4)") { model.ble.sendCommand(4) }
                     }
                 }
@@ -779,6 +797,8 @@ struct TripsSheet: View {
     private func formatDate(_ ms: Int64) -> String {
         guard ms > 0 else { return "—" }
         let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.calendar = Calendar(identifier: .gregorian)
         df.dateFormat = "MM-dd HH:mm"
         return df.string(from: Date(timeIntervalSince1970: TimeInterval(ms) / 1000))
     }

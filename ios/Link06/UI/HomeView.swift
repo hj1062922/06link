@@ -24,24 +24,12 @@ struct HomeView: View {
             .refreshable {
                 await model.refreshStatus(silent: false)
             }
-
-            if let toast = model.toastMessage {
-                Text(toast)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Color(rgb: 0x222630).opacity(0.95))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
-                    .clipShape(Capsule())
-                    .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
-                    .padding(.bottom, 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
         }
+        .toastOverlay(model.toastMessage)
         .sheet(item: $model.activeSheet) { sheet in
             sheetContent(sheet)
                 .environmentObject(model)
+                .toastOverlay(model.toastMessage)
                 .preferredColorScheme(.dark)
         }
     }
@@ -85,7 +73,7 @@ struct HomeView: View {
     }
 
     private var statusBadge: some View {
-        let isBle = model.ble.matchesVehicle(model.session.vin)
+        let isBle = model.ble.matchesVehicle(model.effectiveVin)
         let label: String
         let dot: Color
         if isBle && model.ble.peConfirmed {
@@ -277,19 +265,25 @@ struct HomeView: View {
         var parts: [String] = []
         if !model.status.fuelLevelPct.isEmpty { parts.append("油量 \(model.status.fuelLevelPct)%") }
         else if !model.status.fuelLevel.isEmpty { parts.append("油量 \(model.status.fuelLevel) L") }
+        if model.status.hasElectric && !model.status.chargeLevel.isEmpty {
+            parts.append("电量 \(model.status.chargeLevel)%")
+        }
         if !model.status.interiorTemp.isEmpty { parts.append("车内 \(model.status.interiorTemp)°C") }
         if parts.isEmpty { return "下拉刷新获取实时车况" }
         return parts.joined(separator: " · ")
     }
 
     private var fuelFraction: Double {
-        if let pct = Double(model.status.fuelLevelPct), pct >= 0 {
+        if let pct = Double(model.status.fuelLevelPct), pct.isFinite, pct >= 0 {
             return min(1, pct / 100.0)
         }
-        if let fuel = Double(model.status.fuelLevel), fuel >= 0 {
+        if let fuel = Double(model.status.fuelLevel), fuel.isFinite, fuel >= 0 {
             return min(1, fuel / 51.0)
         }
-        if let dte = Double(model.status.distanceToEmpty), dte >= 0 {
+        if model.status.hasElectric, let evPct = Double(model.status.chargeLevel), evPct.isFinite, evPct >= 0 {
+            return min(1, evPct / 100.0)
+        }
+        if let dte = Double(model.status.distanceToEmpty), dte.isFinite, dte >= 0 {
             return min(1, dte / 650.0)
         }
         return 0

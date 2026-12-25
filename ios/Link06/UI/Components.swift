@@ -26,9 +26,34 @@ struct HoldActionButton: View {
 
     @State private var isPressing = false
     @State private var ringProgress: CGFloat = 0
-    @State private var holdWork: DispatchWorkItem?
 
     var body: some View {
+        if requireHold {
+            buttonLabel
+                .onLongPressGesture(minimumDuration: 0.5, maximumDistance: 30, pressing: { pressing in
+                    isPressing = pressing
+                    if pressing {
+                        withAnimation(.linear(duration: 0.5)) { ringProgress = 1 }
+                    } else {
+                        withAnimation(.easeOut(duration: 0.18)) { ringProgress = 0 }
+                    }
+                }, perform: {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    action()
+                    withAnimation(.easeOut(duration: 0.25)) { ringProgress = 0 }
+                })
+        } else {
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                action()
+            } label: {
+                buttonLabel
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var buttonLabel: some View {
         VStack(spacing: 8) {
             ZStack {
                 Circle()
@@ -58,20 +83,6 @@ struct HoldActionButton: View {
         }
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
-        .onLongPressGesture(minimumDuration: requireHold ? 0.5 : 0.01, maximumDistance: 30, pressing: { pressing in
-            isPressing = pressing
-            if requireHold {
-                if pressing {
-                    withAnimation(.linear(duration: 0.5)) { ringProgress = 1 }
-                } else {
-                    withAnimation(.easeOut(duration: 0.18)) { ringProgress = 0 }
-                }
-            }
-        }, perform: {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            action()
-            withAnimation(.easeOut(duration: 0.25)) { ringProgress = 0 }
-        })
     }
 }
 
@@ -139,8 +150,8 @@ struct TyresTopDownView: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(spacing: 54) {
-                tyreCell(label: "左前", value: values[0], warn: warns[0])
-                tyreCell(label: "左后", value: values[2], warn: warns[2])
+                tyreCell(label: "左前", value: safeValue(0), warn: safeWarn(0))
+                tyreCell(label: "左后", value: safeValue(2), warn: safeWarn(2))
             }
             .frame(maxWidth: .infinity)
 
@@ -158,8 +169,8 @@ struct TyresTopDownView: View {
             }
 
             VStack(spacing: 54) {
-                tyreCell(label: "右前", value: values[1], warn: warns[1])
-                tyreCell(label: "右后", value: values[3], warn: warns[3])
+                tyreCell(label: "右前", value: safeValue(1), warn: safeWarn(1))
+                tyreCell(label: "右后", value: safeValue(3), warn: safeWarn(3))
             }
             .frame(maxWidth: .infinity)
         }
@@ -167,6 +178,14 @@ struct TyresTopDownView: View {
         .padding(.horizontal, 8)
         .background(CockpitTheme.fill)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func safeValue(_ idx: Int) -> String {
+        idx < values.count ? values[idx] : ""
+    }
+
+    private func safeWarn(_ idx: Int) -> Bool {
+        idx < warns.count ? warns[idx] : false
     }
 
     private func tyreCell(label: String, value: String, warn: Bool) -> some View {
@@ -181,11 +200,52 @@ struct TyresTopDownView: View {
     }
 }
 
+struct ToastOverlayModifier: ViewModifier {
+    let message: String?
+
+    func body(content: Content) -> some View {
+        ZStack(alignment: .bottom) {
+            content
+            if let toast = message {
+                Text(toast)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color(rgb: 0x222630).opacity(0.95))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+                    .clipShape(Capsule())
+                    .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+extension View {
+    func toastOverlay(_ message: String?) -> some View {
+        modifier(ToastOverlayModifier(message: message))
+    }
+}
+
+private final class WeakGeeTestProxy: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 /// GeeTest V4 Captcha WebView for Lynk & Co SMS login.
 struct GeeTestCaptchaSheet: View {
     let config: [String: Any]
     let onSuccess: (_ lot: String, _ output: String, _ pass: String, _ gen: String) -> Void
     let onCancel: () -> Void
+    var onError: ((String) -> Void)? = nil
 
     var body: some View {
         NavigationView {
@@ -194,7 +254,7 @@ struct GeeTestCaptchaSheet: View {
                     .font(.system(size: 12))
                     .foregroundColor(CockpitTheme.sub)
                     .padding(.top, 8)
-                GeeTestWebView(config: config, onSuccess: onSuccess, onCancel: onCancel)
+                GeeTestWebView(config: config, onSuccess: onSuccess, onCancel: onCancel, onError: onError)
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .padding(.horizontal, 12)
             }
@@ -215,9 +275,10 @@ private struct GeeTestWebView: UIViewRepresentable {
     let config: [String: Any]
     let onSuccess: (_ lot: String, _ output: String, _ pass: String, _ gen: String) -> Void
     let onCancel: () -> Void
+    let onError: ((String) -> Void)?
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSuccess: onSuccess, onCancel: onCancel)
+        Coordinator(onSuccess: onSuccess, onCancel: onCancel, onError: onError)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -230,17 +291,24 @@ private struct GeeTestWebView: UIViewRepresentable {
         };
         """
         cfg.userContentController.addUserScript(WKUserScript(source: shim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        cfg.userContentController.add(context.coordinator, name: "gt4Notify")
+        cfg.userContentController.add(WeakGeeTestProxy(context.coordinator), name: "gt4Notify")
 
         let web = WKWebView(frame: .zero, configuration: cfg)
+        web.navigationDelegate = context.coordinator
         web.isOpaque = false
         web.backgroundColor = .black
         context.coordinator.webView = web
 
-        let path = (config["resourcePath"] as? String) ?? "https://captcha4.geely.com/www/gt4-index.html"
-        let captchaId = (config["captchaId"] as? String) ?? ""
-        let apiServer = (config["apiServer"] as? String) ?? "https://captcha4.geely.com"
-        let staticServer = (config["staticServer"] as? String) ?? "https://captcha4.geely.com/www/js/"
+        func nonEmpty(_ key: String, fallback: String) -> String {
+            if let s = config[key] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return s
+            }
+            return fallback
+        }
+        let path = nonEmpty("resourcePath", fallback: "https://captcha4.geely.com/www/gt4-index.html")
+        let captchaId = nonEmpty("captchaId", fallback: "")
+        let apiServer = nonEmpty("apiServer", fallback: "https://captcha4.geely.com")
+        let staticServer = nonEmpty("staticServer", fallback: "https://captcha4.geely.com/www/js/")
         let payload: [String: Any] = [
             "captchaId": captchaId,
             "apiServers": [apiServer],
@@ -261,18 +329,39 @@ private struct GeeTestWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "gt4Notify")
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         weak var webView: WKWebView?
         let onSuccess: (String, String, String, String) -> Void
         let onCancel: () -> Void
+        let onError: ((String) -> Void)?
         private var done = false
 
-        init(onSuccess: @escaping (String, String, String, String) -> Void, onCancel: @escaping () -> Void) {
+        init(onSuccess: @escaping (String, String, String, String) -> Void, onCancel: @escaping () -> Void, onError: ((String) -> Void)?) {
             self.onSuccess = onSuccess
             self.onCancel = onCancel
+            self.onError = onError
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            guard !done else { return }
+            done = true
+            DispatchQueue.main.async {
+                self.onError?("人机验证页面加载失败：\(error.localizedDescription)")
+                self.onCancel()
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard !done else { return }
+            done = true
+            DispatchQueue.main.async {
+                self.onError?("人机验证加载异常：\(error.localizedDescription)")
+                self.onCancel()
+            }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

@@ -125,13 +125,19 @@ final class Car3DController: ObservableObject {
 
 private final class HeroSchemeHandler: NSObject, WKURLSchemeHandler {
     private let rootURL: URL?
+    private var stoppedTasks = Set<ObjectIdentifier>()
 
     override init() {
-        self.rootURL = Bundle.main.resourceURL?.appendingPathComponent("hero3d", isDirectory: true)
+        self.rootURL = Bundle.main.resourceURL?.appendingPathComponent("hero3d", isDirectory: true).standardizedFileURL
         super.init()
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let taskId = ObjectIdentifier(urlSchemeTask as AnyObject)
+        guard !stoppedTasks.contains(taskId) else {
+            stoppedTasks.remove(taskId)
+            return
+        }
         guard let url = urlSchemeTask.request.url,
               let root = rootURL else {
             urlSchemeTask.didFailWithError(NSError(domain: "Hero3D", code: 404))
@@ -142,9 +148,15 @@ private final class HeroSchemeHandler: NSObject, WKURLSchemeHandler {
             sendEmpty(task: urlSchemeTask, url: url, status: 403)
             return
         }
-        let fileURL = root.appendingPathComponent(relPath)
-        guard let data = try? Data(contentsOf: fileURL) else {
+        let fileURL = root.appendingPathComponent(relPath).standardizedFileURL
+        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        guard fileURL.path.hasPrefix(rootPrefix),
+              let data = try? Data(contentsOf: fileURL) else {
             sendEmpty(task: urlSchemeTask, url: url, status: 404)
+            return
+        }
+        guard !stoppedTasks.contains(taskId) else {
+            stoppedTasks.remove(taskId)
             return
         }
         let headers: [String: String] = [
@@ -160,7 +172,9 @@ private final class HeroSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        stoppedTasks.insert(ObjectIdentifier(urlSchemeTask as AnyObject))
+    }
 
     private func sendEmpty(task: WKURLSchemeTask, url: URL, status: Int) {
         if let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"]) {
@@ -220,6 +234,8 @@ struct Car3DWebView: UIViewRepresentable {
         web.scrollView.backgroundColor = .clear
         web.scrollView.isScrollEnabled = false
         web.scrollView.bounces = false
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        controller.isReady = false
         controller.webView = web
 
         var comps = URLComponents()

@@ -122,4 +122,38 @@ final class ProtocolSelfTests: XCTestCase {
         let purgeV2 = try RemoteCommands.create(v2: true, action: "air_purge_start", userId: "u1", timestamp: 1)
         XCTAssertEqual(purgeV2["serviceId"] as? String, "RCC_2")
     }
+
+    func testSafeNumberParsingAndStatusIssuesNeverTrap() {
+        XCTAssertEqual(LynkCloudClient.safeRoundInt(123.6), 124)
+        XCTAssertNil(LynkCloudClient.safeRoundInt(.nan))
+        XCTAssertNil(LynkCloudClient.safeRoundInt(.infinity))
+        XCTAssertNil(LynkCloudClient.safeRoundInt(1e20))
+
+        var st = VehicleStatus()
+        st.batteryVoltage = "11.5"
+        st.distanceToEmpty = "NaN"
+        st.fuelLevelPct = "10"
+        st.distanceToService = "Infinity"
+        st.coolantTemp = "115"
+        st.tyreWarning = true
+        st.hasDoorLockStatus = true
+        st.allDoorsLocked = false
+        let issues = Dictionary(LynkCloudClient.issuesOf(st), uniquingKeysWith: { first, _ in first })
+        XCTAssertNotNil(issues["batt"])
+        XCTAssertNotNil(issues["fuel"])
+        XCTAssertNotNil(issues["tyre"])
+        XCTAssertNotNil(issues["doors"])
+        XCTAssertNotNil(issues["coolant"])
+        XCTAssertNil(issues["svc"])
+
+        let validKey = KeyProfile(
+            vin: "L6T79T2E5PN000123",
+            mobileId: String(repeating: "aa", count: 16),
+            txKey: String(repeating: "bb", count: 16),
+            idKey: String(repeating: "cc", count: 16),
+            digitalKey: String(repeating: "dd", count: 149)
+        )
+        XCTAssertTrue(validKey.isValid)
+        XCTAssertFalse(KeyProfile(vin: "SHORT", mobileId: "", txKey: "", idKey: "", digitalKey: "").isValid)
+    }
 }

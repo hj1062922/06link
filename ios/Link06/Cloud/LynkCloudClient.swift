@@ -17,6 +17,7 @@ struct VehicleInfo: Identifiable, Codable, Equatable {
     var vin: String
     var temId: String
     var seriesName: String
+    var seriesCodeVs: String? = nil
     var modelName: String
     var plateNo: String
     var vehicleType: Int
@@ -38,7 +39,7 @@ struct VehicleInfo: Identifiable, Codable, Equatable {
     }
 
     var isLynk06: Bool {
-        seriesName.contains("06")
+        seriesName.contains("06") || (seriesCodeVs ?? "").hasPrefix("BX11")
     }
 }
 
@@ -436,6 +437,7 @@ final class LynkCloudClient {
                 vin: vin,
                 temId: stringVal(item["temId"]),
                 seriesName: stringVal(item["seriesName"]),
+                seriesCodeVs: stringVal(item["seriesCodeVs"]),
                 modelName: stringVal(item["modelName"]),
                 plateNo: stringVal(item["plateNo"]),
                 vehicleType: intVal(item["vehicleType"], default: 0),
@@ -450,11 +452,14 @@ final class LynkCloudClient {
             UserDefaults.standard.set(encoded, forKey: "cached_vehicles")
         }
         let picked = UserDefaults.standard.bool(forKey: "vin_picked")
-        if let chosen = chooseVehicle(vehicles, currentVin: session.vin, picked: picked),
-           chosen.vin != session.vin {
-            session.vin = chosen.vin
-            if !chosen.temId.isEmpty { session.temId = chosen.temId }
-            KeychainStore.saveSession(session)
+        if let chosen = chooseVehicle(vehicles, currentVin: session.vin, picked: picked) {
+            let vinChanged = chosen.vin != session.vin
+            let temChanged = !chosen.temId.isEmpty && chosen.temId != session.temId
+            if vinChanged || temChanged {
+                session.vin = chosen.vin
+                if !chosen.temId.isEmpty { session.temId = chosen.temId }
+                KeychainStore.saveSession(session)
+            }
         }
         return vehicles
     }
@@ -685,7 +690,8 @@ final class LynkCloudClient {
                 st.hasElectric = !st.chargeLevel.isEmpty || !st.electricRange.isEmpty
                 st.charging = boolVal(ev["isCharging"])
                 st.plugged = st.charging || boolVal(ev["isPluggedIn"]) || stringVal(ev["bmshChgConnState"]) == "1" || nonZero(stringVal(ev["statusOfChargerConnection"]))
-                if st.charging, let mins = Double(stringVal(ev["timeToFullyCharged"])).map({ Int($0.rounded()) }), mins > 0, mins < 1440 {
+                if st.charging, let raw = Double(stringVal(ev["timeToFullyCharged"])),
+                   let mins = Self.safeRoundInt(raw), mins > 0, mins < 1440 {
                     st.chargeMinutes = mins
                 }
             }
@@ -700,7 +706,7 @@ final class LynkCloudClient {
                 for i in 0..<4 {
                     let ws = stringVal(cl["winStatus" + keys[i]])
                     let wp = stringVal(cl["winPos" + keys[i]])
-                    let pos = Int((Double(wp) ?? 0).rounded())
+                    let pos = Double(wp).flatMap(Self.safeRoundInt) ?? 0
                     if pos <= 100 && (!ws.isEmpty || !wp.isEmpty) {
                         let isOpen = ws == "0" || ws == "1" || pos > 0
                         st.winPos[i] = isOpen ? 100 : 0
@@ -711,7 +717,7 @@ final class LynkCloudClient {
                         hasWin = true
                     }
                 }
-                let srPos = Int((Double(stringVal(cl["sunroofPos"])) ?? 0).rounded())
+                let srPos = Double(stringVal(cl["sunroofPos"])).flatMap(Self.safeRoundInt) ?? 0
                 st.sunroofStatus = stringVal(cl["sunroofOpenStatus"])
                 st.sunroofOpen = srPos > 0 || st.sunroofStatus == "2"
                 if hasWin && !st.sunroofOpen {
@@ -722,7 +728,7 @@ final class LynkCloudClient {
                 st.seatHeatPass = level03(stringVal(cl["passHeatingSts"]))
                 st.seatHeatRearLeft = level03(stringVal(cl["rlHeatingSts"]))
                 st.seatHeatRearRight = level03(stringVal(cl["rrHeatingSts"]))
-                st.preClimateKnown = cl["preClimateActive"] != nil
+                st.preClimateKnown = cl["preClimateActive"] != nil && !(cl["preClimateActive"] is NSNull)
                 st.preClimateActive = boolVal(cl["preClimateActive"])
             }
             if let ds = add["drivingSafetyStatus"] as? [String: Any] {
@@ -753,15 +759,16 @@ final class LynkCloudClient {
     static func issuesOf(_ st: VehicleStatus) -> [(String, String)] {
         var out: [(String, String)] = []
         let running = st.engineStatus == "engine_running"
-        if let v = Double(st.batteryVoltage) {
+        if let v = Double(st.batteryVoltage), v.isFinite {
             if v < 11.8 { out.append(("batt", "蓄电池电压低 \(st.batteryVoltage)V")) }
             else if !running && v < 12.2 { out.append(("batt", "蓄电池偏低 \(st.batteryVoltage)V")) }
         }
-        let dte = Double(st.distanceToEmpty)
-        let fuel = Double(st.fuelLevel)
-        let pct = Double(st.fuelLevelPct)
+        let dte = Double(st.distanceToEmpty).flatMap { $0.isFinite ? $0 : nil }
+        let fuel = Double(st.fuelLevel).flatMap { $0.isFinite ? $0 : nil }
+        let pct = Double(st.fuelLevelPct).flatMap { $0.isFinite ? $0 : nil }
         if (dte != nil && dte! <= 50) || (pct != nil && pct! <= 12) || (pct == nil && fuel != nil && fuel! <= 6) {
-            let msg = dte == nil ? "油量低" : "油量低，续航 \(Int(dte!.rounded())) km"
+            let dteInt = dte.flatMap(safeRoundInt)
+            let msg = dteInt == nil ? "油量低" : "油量低，续航 \(dteInt!) km"
             out.append(("range", msg))
             out.append(("fuel", msg))
         }
@@ -773,12 +780,12 @@ final class LynkCloudClient {
         if st.winState > 0 && !running { out.append(("win", st.sunroofOpen ? "天窗未关" : "车窗未关")) }
         if !st.serviceWarning.isEmpty && st.serviceWarning != "0" {
             out.append(("svc", "需要保养"))
-        } else if let d = Double(st.distanceToService), d <= 500 {
-            out.append(("svc", "快到保养 (\(Int(d.rounded())) km)"))
+        } else if let d = Double(st.distanceToService), let di = safeRoundInt(d), d <= 500 {
+            out.append(("svc", "快到保养 (\(di) km)"))
         }
         if st.engineOilPressure == "1" { out.append(("oil", "机油压力报警")) }
         else if ["1", "2", "3", "4"].contains(st.engineOilLevel) { out.append(("oil", "机油液位异常")) }
-        if let ct = Double(st.coolantTemp), ct >= 110 { out.append(("coolant", "水温过高 \(st.coolantTemp)°C")) }
+        if let ct = Double(st.coolantTemp), ct.isFinite, ct >= 110 { out.append(("coolant", "水温过高 \(st.coolantTemp)°C")) }
         return out
     }
 
@@ -795,9 +802,10 @@ final class LynkCloudClient {
             throw CloudError.message("当前车型不支持此项远程控制")
         }
         let status = try await getVehicleStatus(vin: session.vin)
-        if let spd = Double(status.speed), spd > 0 {
+        if let spd = Double(status.speed), spd.isFinite, spd > 0 {
             throw CloudError.message("车辆行驶中，禁止远程操作")
         }
+        session = KeychainStore.loadSession()
         let v2 = try await isCarShare20(vin: session.vin)
         let hint = serviceHintFor(v2: v2, action: action)
         var prevSid: String?
@@ -850,6 +858,8 @@ final class LynkCloudClient {
             throw CloudError.message("请先登录并选择车辆")
         }
         let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = Calendar(identifier: .gregorian)
         fmt.dateFormat = "yyyy/MM/dd"
         let now = Date()
         let start = now.addingTimeInterval(-30 * 24 * 3600)
@@ -876,9 +886,11 @@ final class LynkCloudClient {
         let pag = data["pagination"] as? [String: Any]
         let total = intVal(pag?["totalSize"] ?? pag?["totleSize"], default: list.count)
         let records: [TripRecord] = list.map { item in
-            TripRecord(
-                id: stringVal(item["tripId"]).isEmpty ? UUID().uuidString : stringVal(item["tripId"]),
-                startTime: normTs(item["startTime"]),
+            let startTs = normTs(item["startTime"])
+            let rawId = stringVal(item["tripId"])
+            return TripRecord(
+                id: rawId.isEmpty ? UUID().uuidString : "\(rawId)_\(startTs)",
+                startTime: startTs,
                 endTime: normTs(item["endTime"]),
                 distance: Double(stringVal(item["traveledDistance"])) ?? .nan,
                 averageSpeed: Double(stringVal(item["avgSpeed"])) ?? .nan,
@@ -900,6 +912,10 @@ final class LynkCloudClient {
         guard !session.vin.isEmpty, !session.temId.isEmpty else {
             throw CloudError.message("未找到车辆 VIN 或 temId")
         }
+        if let caps = cachedCapabilities(vin: session.vin),
+           let bk = caps["bluetooth_key"], !boolVal(bk["on"]) {
+            throw CloudError.message("当前车辆不支持手机蓝牙钥匙")
+        }
         let activeResp = try await requestWithAutoRefresh(
             method: "GET",
             path: "/api/digitalkey-manager-15/v1/activeStatus",
@@ -908,6 +924,9 @@ final class LynkCloudClient {
             needAuthApi: true
         )
         let activeEnc = stringVal(activeResp["data"])
+        guard !activeEnc.isEmpty else {
+            throw CloudError.message("未返回蓝牙钥匙激活状态数据")
+        }
         let freshToken = KeychainStore.loadSession().token
         let activeJsonStr = try Self.aesCbcDecryptHex(activeEnc, key: try Self.deriveAesKey(freshToken), iv: Self.aesIv)
         let activeJson = try parseJsonDict(activeJsonStr)
@@ -924,6 +943,9 @@ final class LynkCloudClient {
             needAuthApi: true
         )
         let dkEnc = stringVal(dkResp["data"])
+        guard !dkEnc.isEmpty else {
+            throw CloudError.message("未返回蓝牙钥匙密文数据")
+        }
         let dkJsonStr = try Self.aesCbcDecryptHex(dkEnc, key: try Self.deriveAesKey(KeychainStore.loadSession().token), iv: Self.aesIv)
         let dkJson = try parseJsonDict(dkJsonStr)
         var fetched = FetchedKey()
@@ -946,7 +968,7 @@ final class LynkCloudClient {
         let devId = KeychainStore.deviceIdentifier()
         var raw = try await requestRaw(deviceId: devId, method: method, path: path, query: query, body: body, token: session.token, needAuthApi: needAuthApi)
         var json = try parseJsonDict(raw)
-        if stringVal(json["code"]) == "1402", try await refreshSession() {
+        if stringVal(json["code"]) == "1402", (try? await refreshSession()) == true {
             session = KeychainStore.loadSession()
             raw = try await requestRaw(deviceId: devId, method: method, path: path, query: query, body: body, token: session.token, needAuthApi: needAuthApi)
             json = try parseJsonDict(raw)
@@ -1337,14 +1359,20 @@ final class LynkCloudClient {
         return v
     }
 
+    static func safeRoundInt(_ value: Double) -> Int? {
+        guard value.isFinite, value >= -1e15, value <= 1e15 else { return nil }
+        return Int(value.rounded())
+    }
+
     private func cleanNumber(_ s: String) -> String {
-        guard let v = Double(s.trimmingCharacters(in: .whitespaces)), !v.isNaN else { return "" }
-        return v == v.rounded() ? String(Int(v.rounded())) : String(v)
+        guard let v = Double(s.trimmingCharacters(in: .whitespaces)), v.isFinite else { return "" }
+        if v == v.rounded(), let rounded = Self.safeRoundInt(v) { return String(rounded) }
+        return String(v)
     }
 
     private func formatKpa(_ s: String) -> String {
-        guard !s.isEmpty, let v = Double(s) else { return s }
-        return String(Int(v.rounded()))
+        guard !s.isEmpty, let v = Double(s), let rounded = Self.safeRoundInt(v) else { return s }
+        return String(rounded)
     }
 
     private func decodeExtTemp(_ s: String) -> String {
