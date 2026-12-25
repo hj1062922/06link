@@ -1,0 +1,64 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build iOS Unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+    scripts:
+      - name: Stage shared 3D model and car images from Android assets
+        script: |
+          mkdir -p ios/Link06/Resources/hero3d ios/Link06/Resources/Images
+          cp -R app/src/main/assets/hero3d/. ios/Link06/Resources/hero3d/
+          cp app/src/main/res/drawable-nodpi/car_top_*.png ios/Link06/Resources/Images/
+          cp app/src/main/res/drawable-nodpi/hero_base.png ios/Link06/Resources/Images/
+      - name: Install XcodeGen and generate Xcode project
+        script: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd ios
+          xcodegen generate --spec project.yml
+      - name: Run protocol & crypto parity unit tests (iOS Simulator)
+        script: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          for runtime in sorted(data.keys(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for dev in data[runtime]:
+                  if dev.get("isAvailable"):
+                      print(dev["udid"])
+                      sys.exit(0)
+          ')
+          test -n "$SIM_ID"
+          echo "Using simulator UDID: $SIM_ID"
+          xcodebuild \
+            -project ios/Link06.xcodeproj \
+            -scheme Link06 \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+      - name: Build unsigned Release arm64 iOS app and package IPA
+        script: |
+          xcodebuild \
+            -project ios/Link06.xcodeproj \
+            -scheme Link06 \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            CONFIGURATION_BUILD_DIR="$PWD/ios/build/iphoneos" \
+            build
+          rm -rf dist Link06-unsigned.ipa
+          mkdir -p dist/Payload
+          cp -R ios/build/iphoneos/Link06.app dist/Payload/Link06.app
+          (cd dist && zip -r -y ../Link06-unsigned.ipa Payload)
+          ls -lh Link06-unsigned.ipa
+    artifacts:
+      - Link06-unsigned.ipa
