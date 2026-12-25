@@ -13,6 +13,7 @@ struct LoginSheet: View {
     @State private var password = ""
     @State private var loading = false
     @State private var errorMsg = ""
+    @State private var smsCertify = ""
     @State private var captchaConfig: [String: Any]?
     @State private var showCaptcha = false
 
@@ -51,6 +52,7 @@ struct LoginSheet: View {
                         Text(errorMsg)
                             .font(.system(size: 13))
                             .foregroundColor(CockpitTheme.danger)
+                            .textSelection(.enabled)
                     }
                 }
 
@@ -113,7 +115,7 @@ struct LoginSheet: View {
         Task {
             defer { loading = false }
             do {
-                _ = try await LynkCloudClient.shared.validateGeeTestAndSendSms(
+                smsCertify = try await LynkCloudClient.shared.validateGeeTestAndSendSms(
                     mobile: mobile, lotNumber: lot, captchaOutput: output, passToken: pass, genTime: gen
                 )
                 model.showToast("验证码已发送")
@@ -130,7 +132,15 @@ struct LoginSheet: View {
             defer { loading = false }
             do {
                 if mode == 0 {
-                    _ = try await LynkCloudClient.shared.loginWithAppServicesSms(mobile: mobile, code: smsCode)
+                    if !smsCertify.isEmpty {
+                        _ = try await LynkCloudClient.shared.loginWithAppServicesSms(mobile: mobile, code: smsCode)
+                    } else {
+                        do {
+                            _ = try await LynkCloudClient.shared.loginWithAppServicesSms(mobile: mobile, code: smsCode)
+                        } catch {
+                            _ = try await LynkCloudClient.shared.loginWithSmsCode(mobile: mobile, code: smsCode)
+                        }
+                    }
                 } else {
                     _ = try await LynkCloudClient.shared.loginWithPassword(username: mobile, password: password)
                 }

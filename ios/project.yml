@@ -14,6 +14,7 @@ targets:
         excludes:
           - "Info.plist"
           - "Resources/**"
+      - path: Link06/Resources/Assets.xcassets
       - path: Link06/Resources/hero3d
         type: folder
         buildPhase: resources
@@ -26,6 +27,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.link06.carcontrol
         PRODUCT_NAME: Link06
         INFOPLIST_FILE: Link06/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         TARGETED_DEVICE_FAMILY: "1"

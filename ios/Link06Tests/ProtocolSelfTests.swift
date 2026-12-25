@@ -83,6 +83,14 @@ final class ProtocolSelfTests: XCTestCase {
         let rsa = try LynkCloudClient.rsaEncryptBase64("TestPass123", publicKeyBase64: LynkCloudClient.tspPublicKey)
         XCTAssertFalse(rsa.isEmpty)
         XCTAssertNotNil(Data(base64Encoded: rsa))
+
+        // OAuth accessCode extraction must reject API error codes and handle nested/plain success formats
+        XCTAssertEqual(LynkCloudClient.extractAccessCode("{\"code\":\"401\",\"message\":\"unauthorized\"}"), "")
+        XCTAssertEqual(LynkCloudClient.extractAccessCode("{\"code\":\"fail\",\"message\":\"bad secret\",\"data\":null}"), "")
+        XCTAssertEqual(LynkCloudClient.extractAccessCode("{\"code\":\"success\",\"data\":{\"accessCode\":\"AUTH_1\"}}"), "AUTH_1")
+        XCTAssertEqual(LynkCloudClient.extractAccessCode("{\"code\":\"success\",\"data\":{\"code\":\"AUTH_2\"}}"), "AUTH_2")
+        XCTAssertEqual(LynkCloudClient.extractAccessCode("{\"code\":\"success\",\"data\":\"{\\\"code\\\":\\\"AUTH_3\\\"}\"}"), "AUTH_3")
+        XCTAssertEqual(LynkCloudClient.extractAccessCode("{\"code\":\"success\",\"data\":\"AUTH_4\"}"), "AUTH_4")
     }
 
     func testRemoteCommandsV1AndV2() throws {

@@ -269,35 +269,90 @@ final class LynkCloudClient {
         return try await exchangeAppTokenForTsp(deviceId: devId, centerToken: centerToken, account: mobile.trimmingCharacters(in: .whitespaces))
     }
 
+    func loginWithSmsCode(mobile: String, code: String) async throws -> CloudSession {
+        let devId = KeychainStore.deviceIdentifier()
+        let body = try jsonString([
+            "mobile": mobile.trimmingCharacters(in: .whitespaces),
+            "verificationCode": code.trimmingCharacters(in: .whitespaces),
+            "source": "2",
+            "lang": "cn",
+            "type": Self.bleAuthKey,
+            "device_id": devId
+        ])
+        guard let url = URL(string: "https://sso.lynkco.com/uaa/mobileCodeLogin") else {
+            throw CloudError.message("无效登录地址")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
+        req.httpBody = Data(body.utf8)
+        let (data, resp) = try await urlSession.data(for: req)
+        let raw = String(data: data, encoding: .utf8) ?? "{\"code\":\"\((resp as? HTTPURLResponse)?.statusCode ?? 0)\"}"
+        let json = try parseJsonDict(raw)
+        var ssoToken = stringVal(json["access_token"])
+        if ssoToken.isEmpty { ssoToken = stringVal(json["accessToken"]) }
+        if ssoToken.isEmpty, let d = json["data"] as? [String: Any] {
+            ssoToken = stringVal(d["access_token"]).isEmpty ? stringVal(d["accessToken"]) : stringVal(d["access_token"])
+        }
+        guard !ssoToken.isEmpty else {
+            throw CloudError.message(extractMsg(json, raw))
+        }
+        do {
+            return try await exchangeForTsp(deviceId: devId, identityType: "haowu", accessToken: ssoToken, account: mobile.trimmingCharacters(in: .whitespaces))
+        } catch {
+            return try await exchangeForTsp(deviceId: devId, identityType: "lid", accessToken: ssoToken, account: mobile.trimmingCharacters(in: .whitespaces))
+        }
+    }
+
     private func exchangeAppTokenForTsp(deviceId: String, centerToken: String, account: String) async throws -> CloudSession {
-        if let raw = try? await appServicesRequest(
-            method: "GET",
-            path: "/auth/oauth2/access-code",
-            query: ["scope": "openid", "state": "vehiclenet"],
-            body: nil,
-            headers: ["token": centerToken, "AppSecret": Self.gwOauthAppSecret, "x-requireToken": "true"]
-        ) {
-            let code = extractAccessCode(raw)
+        var trace: [String] = []
+        do {
+            let raw = try await appServicesRequest(
+                method: "GET",
+                path: "/auth/oauth2/access-code",
+                query: ["scope": "openid", "state": "vehiclenet"],
+                body: nil,
+                headers: ["token": centerToken, "AppSecret": Self.gwOauthAppSecret, "x-requireToken": "true"]
+            )
+            let code = Self.extractAccessCode(raw)
             if !code.isEmpty {
                 return try await loginWithAuthCode(code, account: account)
             }
+            trace.append("ac:\(shortApiTag(raw))")
+        } catch {
+            trace.append("ac:\(error.localizedDescription)")
         }
-        if let raw = try? await appServicesRequest(
-            method: "GET",
-            path: "/auth/oauth2/v4/auth-code",
-            query: ["clientId": "30000028", "responseType": "code", "scope": "snsapiUserinfo"],
-            body: nil,
-            headers: ["token": centerToken, "x-requireToken": "true"]
-        ) {
-            let code = extractAccessCode(raw)
+
+        do {
+            let raw = try await appServicesRequest(
+                method: "GET",
+                path: "/auth/oauth2/v4/auth-code",
+                query: ["clientId": "30000028", "responseType": "code", "scope": "snsapiUserinfo"],
+                body: nil,
+                headers: ["token": centerToken, "x-requireToken": "true"]
+            )
+            let code = Self.extractAccessCode(raw)
             if !code.isEmpty {
                 return try await loginWithAuthCode(code, account: account)
             }
+            trace.append("v4:\(shortApiTag(raw))")
+        } catch {
+            trace.append("v4:\(error.localizedDescription)")
         }
+
         do {
             return try await exchangeForTsp(deviceId: deviceId, identityType: "haowu", accessToken: centerToken, account: account)
         } catch {
-            return try await exchangeForTsp(deviceId: deviceId, identityType: "lid", accessToken: centerToken, account: account)
+            trace.append("hw:\(error.localizedDescription)")
+            do {
+                return try await exchangeForTsp(deviceId: deviceId, identityType: "lid", accessToken: centerToken, account: account)
+            } catch {
+                trace.append("lid:\(error.localizedDescription)")
+                throw CloudError.message("换取TSP令牌失败: \(trace.joined(separator: " | "))")
+            }
         }
     }
 
@@ -1152,23 +1207,67 @@ final class LynkCloudClient {
 
     // MARK: - JSON & Parsing Utilities
 
-    private func extractAccessCode(_ raw: String) -> String {
-        guard let json = try? parseJsonDict(raw) else { return "" }
-        for k in ["accessCode", "code"] {
-            let v = stringVal(json[k])
-            if !v.isEmpty && !["success", "1000", "200", "null"].contains(v) { return v }
+    static func extractAccessCode(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ""
         }
+        let topCode = staticStringVal(json["code"])
+        let topOk = staticBoolVal(json["success"]) || ["success", "1000", "200"].contains(topCode.lowercased())
+        let hasErrorWrapper = !topCode.isEmpty && !topOk && (json["message"] != nil || json["msg"] != nil || json["data"] != nil || json["result"] != nil)
+        if hasErrorWrapper {
+            return ""
+        }
+        let topAccess = staticStringVal(json["accessCode"])
+        if !topAccess.isEmpty && topAccess != "null" { return topAccess }
         for k in ["data", "result"] {
             if let obj = json[k] as? [String: Any] {
-                let v = stringVal(obj["accessCode"]).isEmpty ? stringVal(obj["code"]) : stringVal(obj["accessCode"])
-                if !v.isEmpty && v != "null" { return v }
-            } else if let str = json[k] as? String, str.trimmingCharacters(in: .whitespaces).hasPrefix("{"),
-                      let obj = try? parseJsonDict(str) {
-                let v = stringVal(obj["accessCode"]).isEmpty ? stringVal(obj["code"]) : stringVal(obj["accessCode"])
-                if !v.isEmpty && v != "null" { return v }
+                for field in ["accessCode", "authCode", "code"] {
+                    let v = staticStringVal(obj[field])
+                    if !v.isEmpty && v != "null" { return v }
+                }
+            } else if let str = json[k] as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("{"),
+                   let nestedData = trimmed.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: nestedData) as? [String: Any] {
+                    for field in ["accessCode", "authCode", "code"] {
+                        let v = staticStringVal(obj[field])
+                        if !v.isEmpty && v != "null" { return v }
+                    }
+                } else if topOk, !trimmed.isEmpty, trimmed != "null" {
+                    return trimmed
+                }
             }
         }
+        if !topCode.isEmpty && !["success", "1000", "200", "null", "fail", "failed", "error"].contains(topCode.lowercased()),
+           !(topCode.count == 3 && topCode.allSatisfy(\.isNumber)) {
+            return topCode
+        }
         return ""
+    }
+
+    private func shortApiTag(_ raw: String) -> String {
+        guard let json = try? parseJsonDict(raw) else { return String(raw.prefix(40)) }
+        let c = stringVal(json["code"])
+        let m = stringVal(json["message"])
+        return m.isEmpty ? (c.isEmpty ? "empty" : c) : "\(c):\(m)"
+    }
+
+    private static func staticStringVal(_ v: Any?) -> String {
+        if let s = v as? String { return s == "null" ? "" : s }
+        if let n = v as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
+            return n.stringValue
+        }
+        return ""
+    }
+
+    private static func staticBoolVal(_ v: Any?, default def: Bool = false) -> Bool {
+        if let b = v as? Bool { return b }
+        if let n = v as? NSNumber { return n.boolValue }
+        if let s = v as? String { return s.lowercased() == "true" || s == "1" }
+        return def
     }
 
     private func isOk(_ json: [String: Any]) -> Bool {
