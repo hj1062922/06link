@@ -178,6 +178,12 @@ final class LynkCloudClient {
         urlSession = URLSession(configuration: cfg)
     }
 
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
     private static func dx(_ bytes: [Int8]) -> String {
         var out = [UInt8](repeating: 0, count: bytes.count)
         for i in 0..<bytes.count {
@@ -316,7 +322,7 @@ final class LynkCloudClient {
 
     private func exchangeForTsp(deviceId: String, identityType: String, accessToken: String, account: String) async throws -> CloudSession {
         let body = try jsonString(["accessToken": accessToken])
-        let raw = try await requestRaw(deviceId: devId, method: "POST", path: "/auth/account/session/secure", query: ["identity_type": identityType], body: body, token: "", needAuthApi: false)
+        let raw = try await requestRaw(deviceId: deviceId, method: "POST", path: "/auth/account/session/secure", query: ["identity_type": identityType], body: body, token: "", needAuthApi: false)
         return try saveTspResponse(raw, account: account)
     }
 
@@ -463,10 +469,10 @@ final class LynkCloudClient {
                 || show.caseInsensitiveCompare("carshare2.0") == .orderedSame
                 || caps["remote_control_window_2"] != nil
                 || caps["remote_climate_control_2"] != nil
-            lock.lock()
-            capsCache[targetVin] = caps
-            carShare20Cache[targetVin] = v2
-            lock.unlock()
+            withLock {
+                capsCache[targetVin] = caps
+                carShare20Cache[targetVin] = v2
+            }
             if let data = try? JSONSerialization.data(withJSONObject: caps) {
                 UserDefaults.standard.set(data, forKey: "caps_\(targetVin)")
             }
@@ -476,25 +482,17 @@ final class LynkCloudClient {
 
     func cachedCapabilities(vin: String) -> [String: [String: Any]]? {
         guard !vin.isEmpty else { return nil }
-        lock.lock()
-        let mem = capsCache[vin]
-        lock.unlock()
-        if let mem = mem { return mem }
+        if let mem = withLock({ capsCache[vin] }) { return mem }
         if let data = UserDefaults.standard.data(forKey: "caps_\(vin)"),
            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
-            lock.lock()
-            capsCache[vin] = parsed
-            lock.unlock()
+            withLock { capsCache[vin] = parsed }
             return parsed
         }
         return nil
     }
 
     func isCarShare20(vin: String) async throws -> Bool {
-        lock.lock()
-        let cached = carShare20Cache[vin]
-        lock.unlock()
-        if let cached = cached { return cached }
+        if let cached = withLock({ carShare20Cache[vin] }) { return cached }
         var caps = cachedCapabilities(vin: vin)
         if caps == nil || caps!.isEmpty {
             caps = try await refreshCapabilities(vin: vin)
@@ -505,9 +503,7 @@ final class LynkCloudClient {
             || show.caseInsensitiveCompare("carshare2.0") == .orderedSame
             || c["remote_control_window_2"] != nil
             || c["remote_climate_control_2"] != nil
-        lock.lock()
-        carShare20Cache[vin] = v2
-        lock.unlock()
+        withLock { carShare20Cache[vin] = v2 }
         return v2
     }
 
@@ -751,9 +747,7 @@ final class LynkCloudClient {
         let hint = serviceHintFor(v2: v2, action: action)
         var prevSid: String?
         if !v2, let hint = hint {
-            lock.lock()
-            prevSid = lastCmdSessions["\(session.vin):\(hint)"]
-            lock.unlock()
+            prevSid = withLock { lastCmdSessions["\(session.vin):\(hint)"] }
         }
         let payload = try RemoteCommands.create(
             v2: v2,
@@ -768,13 +762,13 @@ final class LynkCloudClient {
         let returnedSid = stringVal((resp["data"] as? [String: Any])?["sessionId"])
         let sid = stringVal(payload["serviceId"])
         if !returnedSid.isEmpty, !sid.isEmpty {
-            lock.lock()
-            if (payload["command"] as? String) == "start" {
-                lastCmdSessions["\(session.vin):\(sid)"] = returnedSid
-            } else {
-                lastCmdSessions.removeValue(forKey: "\(session.vin):\(sid)")
+            withLock {
+                if (payload["command"] as? String) == "start" {
+                    lastCmdSessions["\(session.vin):\(sid)"] = returnedSid
+                } else {
+                    lastCmdSessions.removeValue(forKey: "\(session.vin):\(sid)")
+                }
             }
-            lock.unlock()
         }
         return returnedSid
     }
@@ -1067,7 +1061,7 @@ final class LynkCloudClient {
                             keyBuf.baseAddress, key.count,
                             ivBuf.baseAddress,
                             inBuf.baseAddress, data.count,
-                            outBuf.baseAddress, out.count,
+                            outBuf.baseAddress, outBuf.count,
                             &outMoved
                         )
                     }

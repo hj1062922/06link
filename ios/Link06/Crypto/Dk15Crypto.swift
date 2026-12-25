@@ -83,7 +83,7 @@ enum Dk15Crypto {
                             keyBuf.baseAddress, communicationKey.count,
                             ivBuf.baseAddress,
                             inBuf.baseAddress, input.count,
-                            outBuf.baseAddress, output.count,
+                            outBuf.baseAddress, outBuf.count,
                             &outMoved
                         )
                     }
