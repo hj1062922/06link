@@ -611,7 +611,7 @@ struct BleKeySheet: View {
                         HStack {
                             Text("iOS 息屏后台唤醒").foregroundColor(CockpitTheme.sub)
                             Spacer()
-                            Text(hasSvc ? "车端广播含服务 UUID" : "仅厂商广播，需前台或已连")
+                            Text(hasSvc ? "支持（广播含服务 UUID）" : "仅厂商广播，息屏无法主动重连")
                                 .font(.system(size: 12))
                                 .foregroundColor(hasSvc ? CockpitTheme.ok : CockpitTheme.warn)
                         }

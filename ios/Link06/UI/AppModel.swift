@@ -1,6 +1,51 @@
 import Foundation
 import SwiftUI
 import Combine
+import UIKit
+
+struct CloudExpectation {
+    var engineRunning: Bool?
+    var allDoorsLocked: Bool?
+    var preClimateActive: Bool?
+    var expiresAt: Date = .distantPast
+
+    var isEmpty: Bool {
+        engineRunning == nil && allDoorsLocked == nil && preClimateActive == nil
+    }
+
+    mutating func reconcile(status: inout VehicleStatus, now: Date = Date()) {
+        guard now < expiresAt else {
+            engineRunning = nil
+            allDoorsLocked = nil
+            preClimateActive = nil
+            return
+        }
+        if let wantEngine = engineRunning {
+            let isRunning = status.engineStatus == "engine_running"
+            if isRunning == wantEngine {
+                engineRunning = nil
+            } else {
+                status.engineStatus = wantEngine ? "engine_running" : "engine_off"
+            }
+        }
+        if let wantLock = allDoorsLocked {
+            if status.hasDoorLockStatus && status.allDoorsLocked == wantLock {
+                allDoorsLocked = nil
+            } else {
+                status.hasDoorLockStatus = true
+                status.allDoorsLocked = wantLock
+            }
+        }
+        if let wantClimate = preClimateActive {
+            if status.preClimateKnown && status.preClimateActive == wantClimate {
+                preClimateActive = nil
+            } else {
+                status.preClimateKnown = true
+                status.preClimateActive = wantClimate
+            }
+        }
+    }
+}
 
 struct PaintPreset: Identifiable {
     let name: String
@@ -100,6 +145,11 @@ final class AppModel: ObservableObject {
     private var toastWork: DispatchWorkItem?
     private var tripGeocodeCache: [String: String] = [:]
     private var tripGeocodeTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var reconcileTask: Task<Void, Never>?
+    private var lastRefreshAt: Date = .distantPast
+    private var cloudExpectation = CloudExpectation()
+    private var foregroundObserver: NSObjectProtocol?
 
     init() {
         car3d.paint = paintName
@@ -134,6 +184,19 @@ final class AppModel: ObservableObject {
         }
         if session.isLoggedIn {
             Task { await refreshStatus(silent: true) }
+        }
+
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.session.isLoggedIn else { return }
+                if Date().timeIntervalSince(self.lastRefreshAt) >= 10 {
+                    await self.refreshStatus(silent: true)
+                }
+            }
         }
     }
 
@@ -277,26 +340,117 @@ final class AppModel: ObservableObject {
             return
         }
         if silent && session.kickedOut { return }
-        if isRefreshing { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
-        do {
-            let fresh = try await LynkCloudClient.shared.getVehicleStatus(vin: session.vin)
-            session = KeychainStore.loadSession()
-            status = fresh
-            mergeBleSnapshot()
-            car3d.update(status: status, animateLock: true)
-            if !silent { showToast("车况已刷新") }
-        } catch {
-            session = KeychainStore.loadSession()
-            if !silent { showToast("刷新失败：\(error.localizedDescription)") }
+        if let existing = refreshTask {
+            await existing.value
+            return
         }
+        // Detach from SwiftUI .refreshable task lifecycle so view re-renders never cancel the HTTP request.
+        let task = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            self.isRefreshing = true
+            defer {
+                self.isRefreshing = false
+                self.refreshTask = nil
+            }
+            do {
+                var fresh = try await LynkCloudClient.shared.getVehicleStatus(vin: self.session.vin)
+                self.session = KeychainStore.loadSession()
+                self.lastRefreshAt = Date()
+                self.cloudExpectation.reconcile(status: &fresh)
+                self.status = fresh
+                self.mergeBleSnapshot()
+                self.car3d.update(status: self.status, animateLock: true)
+                if !silent { self.showToast("车况已刷新") }
+            } catch {
+                self.session = KeychainStore.loadSession()
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+                if !silent { self.showToast("刷新失败：\(error.localizedDescription)") }
+            }
+        }
+        refreshTask = task
+        await task.value
     }
 
     func mergeBleSnapshot() {
         if ble.matchesVehicle(effectiveVin), let merged = ble.applySnapshot(to: status) {
+            if ble.hasVehicleStatus {
+                if let wantLock = cloudExpectation.allDoorsLocked, merged.allDoorsLocked == wantLock {
+                    cloudExpectation.allDoorsLocked = nil
+                }
+                if let wantEngine = cloudExpectation.engineRunning,
+                   (merged.engineStatus == "engine_running") == wantEngine {
+                    cloudExpectation.engineRunning = nil
+                }
+            }
             status = merged
             car3d.update(status: status, animateLock: true)
+        }
+    }
+
+    private func applyOptimisticControl(_ action: String) {
+        var updated = status
+        let expiry = Date().addingTimeInterval(60)
+        if action == "lock" {
+            updated.hasDoorLockStatus = true
+            updated.allDoorsLocked = true
+            cloudExpectation.allDoorsLocked = true
+            cloudExpectation.expiresAt = expiry
+            car3d.playLock(true)
+        } else if action == "unlock" {
+            updated.hasDoorLockStatus = true
+            updated.allDoorsLocked = false
+            cloudExpectation.allDoorsLocked = false
+            cloudExpectation.expiresAt = expiry
+            car3d.playLock(false)
+        } else if action.hasPrefix("find_") {
+            car3d.playFind()
+        } else if action == "engine_stop" {
+            updated.engineStatus = "engine_off"
+            cloudExpectation.engineRunning = false
+            cloudExpectation.expiresAt = expiry
+        } else if action.hasPrefix("engine_start") {
+            updated.engineStatus = "engine_running"
+            cloudExpectation.engineRunning = true
+            cloudExpectation.expiresAt = expiry
+        } else if action == "ac_stop" {
+            updated.preClimateKnown = true
+            updated.preClimateActive = false
+            cloudExpectation.preClimateActive = false
+            cloudExpectation.expiresAt = expiry
+        } else if action.hasPrefix("ac_start") || action == "ac_cool" || action == "ac_warm" {
+            updated.preClimateKnown = true
+            updated.preClimateActive = true
+            cloudExpectation.preClimateActive = true
+            cloudExpectation.expiresAt = expiry
+        } else if action == "win_close" || action == "roof_close" {
+            updated.winState = 0
+            if action == "roof_close" { updated.sunroofOpen = false }
+        } else if action == "win_ventilate" {
+            updated.winState = 1
+        } else if action == "win_open" {
+            updated.winState = 2
+        } else if action == "trunk_open" {
+            updated.trunkOpen = true
+            updated.trunkState = 1
+        } else if action == "trunk_close" {
+            updated.trunkOpen = false
+            updated.trunkState = 0
+        }
+        status = updated
+        car3d.update(status: status, animateLock: false)
+    }
+
+    private func scheduleReconcileRefreshes() {
+        reconcileTask?.cancel()
+        reconcileTask = Task { @MainActor [weak self] in
+            // TSP typically takes 5-20s to receive updated telemetry from the T-Box after remote control.
+            for delayNs: UInt64 in [4_000_000_000, 6_000_000_000, 10_000_000_000] {
+                try? await Task.sleep(nanoseconds: delayNs)
+                if Task.isCancelled { return }
+                guard let self = self else { return }
+                await self.refreshStatus(silent: true)
+                if self.cloudExpectation.isEmpty { return }
+            }
         }
     }
 
@@ -333,12 +487,9 @@ final class AppModel: ObservableObject {
             defer { isSendingControl = false }
             do {
                 _ = try await LynkCloudClient.shared.control(action: action)
-                if action == "lock" { car3d.playLock(true) }
-                else if action == "unlock" { car3d.playLock(false) }
-                else if action.hasPrefix("find_") { car3d.playFind() }
+                applyOptimisticControl(action)
                 showToast("云端指令已下发")
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                await refreshStatus(silent: true)
+                scheduleReconcileRefreshes()
             } catch {
                 showToast(error.localizedDescription)
             }

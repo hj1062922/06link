@@ -8,6 +8,7 @@ final class BleKeyManager: NSObject, ObservableObject {
     static let shared = BleKeyManager()
 
     private static let serviceUUID = CBUUID(string: "02362AF7-CF3A-11E1-EFDE-0002A5D5C51B")
+    private static let shortServiceUUID = CBUUID(string: "2AF7")
     private static let writeUUID = CBUUID(string: "02362A10-CF3A-11E1-EFDE-0002A5D5C51B")
     private static let notifyUUID = CBUUID(string: "02362A11-CF3A-11E1-EFDE-0002A5D5C51B")
     private static let commandTTL: TimeInterval = 15
@@ -77,6 +78,7 @@ final class BleKeyManager: NSObject, ObservableObject {
     private var rssiTimer: Timer?
     private var cycleFireTimer: Timer?
     private var lifecycleObservers: [NSObjectProtocol] = []
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
 
     private override init() {
         super.init()
@@ -206,7 +208,11 @@ final class BleKeyManager: NSObject, ObservableObject {
         st.hoodState = hoodState
         st.trunkOpen = trunkState == 1
         st.hoodOpen = hoodState == 1
-        if engineState == 1 { st.engineStatus = "engine_running" }
+        if engineState == 1 || engineState == 3 {
+            st.engineStatus = "engine_running"
+        } else if engineState == 0 {
+            st.engineStatus = "engine_off"
+        }
         return st
     }
 
@@ -230,13 +236,50 @@ final class BleKeyManager: NSObject, ObservableObject {
         return true
     }
 
+    static func mergeScanServiceUUIDs(defaults: [String], cached: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in defaults + cached {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            out.append(trimmed)
+        }
+        return out
+    }
+
+    private func backgroundScanUUIDs() -> [CBUUID] {
+        let cached = activeVin.isEmpty
+            ? []
+            : (UserDefaults.standard.stringArray(forKey: "ble_adv_uuids_\(activeVin)") ?? [])
+        let merged = Self.mergeScanServiceUUIDs(
+            defaults: [Self.serviceUUID.uuidString, Self.shortServiceUUID.uuidString],
+            cached: cached
+        )
+        return merged.map { CBUUID(string: $0) }
+    }
+
+    private func beginBgTask() {
+        guard bgTaskId == .invalid else { return }
+        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "Link06BleHandshake") { [weak self] in
+            self?.endBgTask()
+        }
+    }
+
+    private func endBgTask() {
+        guard bgTaskId != .invalid else { return }
+        let id = bgTaskId
+        bgTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
     private func startScanOrPendingConnect() {
         guard !stopped, peripheral == nil, key != nil, central.state == .poweredOn else { return }
         central.stopScan()
         if isInBackground {
-            // iOS suspends nil-service scans in background; switch to hardware-offloaded service-UUID scan.
-            central.scanForPeripherals(withServices: [Self.serviceUUID], options: nil)
-            appendLog("切换后台服务过滤扫描 (02362AF7)")
+            // iOS suspends nil-service scans in background; scan with all known car service UUIDs.
+            let uuids = backgroundScanUUIDs()
+            central.scanForPeripherals(withServices: uuids, options: nil)
+            appendLog("切换后台服务过滤扫描 (\(uuids.map(\.uuidString).joined(separator: ",")))")
         } else {
             // Scan broadly in foreground so manufacturer-data-only vehicle ads match reliably.
             central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
@@ -247,6 +290,10 @@ final class BleKeyManager: NSObject, ObservableObject {
 
     private func handleAppBackgrounded() {
         isInBackground = true
+        if !stopped && peripheral != nil && (!isReady || (isPassiveEnabled && !peConfirmed && carProtoVer != 1)) {
+            // Keep brief background budget so an in-flight handshake or 0501 PE enable finishes cleanly.
+            beginBgTask()
+        }
         if !stopped && peripheral == nil && key != nil && central.state == .poweredOn {
             startScanOrPendingConnect()
         }
@@ -254,6 +301,7 @@ final class BleKeyManager: NSObject, ObservableObject {
 
     private func handleAppForegrounded() {
         isInBackground = false
+        endBgTask()
         if !stopped && peripheral == nil && key != nil && central.state == .poweredOn {
             startScanOrPendingConnect()
         }
@@ -307,6 +355,7 @@ final class BleKeyManager: NSObject, ObservableObject {
             central.cancelPeripheralConnection(p)
             peripheral = nil
         }
+        endBgTask()
     }
 
     private func stopCleanly(_ status: String) {
@@ -622,6 +671,7 @@ final class BleKeyManager: NSObject, ObservableObject {
         if on {
             peRetryCount = 0
             peRetryWork?.cancel()
+            endBgTask()
             updateStatus("无感进入已开启 · 由车辆判断靠近与离车")
             scheduleCycleFireIfNeeded(immediateDelay: 1.5)
         } else {
@@ -763,26 +813,37 @@ extension BleKeyManager: CBCentralManagerDelegate, CBPeripheralDelegate {
               let matched = Dk15Crypto.parseAdvertisement(mfgData: mfg, vin: vinBytes, txKey: txKey) else {
             return
         }
-        let uuids = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
-        let hasSvc = uuids.contains(Self.serviceUUID)
-        advHasServiceUUID = hasSvc
+        let svcUUIDs = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? [])
+            + (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? [])
+            + (advertisementData[CBAdvertisementDataSolicitedServiceUUIDsKey] as? [CBUUID] ?? [])
+        let uuidStrings = svcUUIDs.map(\.uuidString)
+        let hasAnySvc = !uuidStrings.isEmpty
+        advHasServiceUUID = hasAnySvc
+        if hasAnySvc && !activeVin.isEmpty {
+            let existing = UserDefaults.standard.stringArray(forKey: "ble_adv_uuids_\(activeVin)") ?? []
+            let merged = Self.mergeScanServiceUUIDs(defaults: existing, cached: uuidStrings)
+            UserDefaults.standard.set(merged, forKey: "ble_adv_uuids_\(activeVin)")
+        }
         radioRandom = matched.radioRandom
         carProtoVer = matched.protoVer
         protoVer = matched.protoVer
         lastRssi = rssiVal == 127 ? 0 : rssiVal
-        appendLog("匹配车辆广播 v\(carProtoVer) rssi=\(rssiVal)dBm svcUUID=\(hasSvc ? "有" : "无")")
+        let svcDesc = hasAnySvc ? uuidStrings.joined(separator: ",") : "无"
+        appendLog("匹配车辆广播 v\(carProtoVer) rssi=\(rssiVal)dBm svcUUID=\(svcDesc)")
         if let dkId = key?.dkId, !dkId.isEmpty {
             UserDefaults.standard.set(p.identifier.uuidString, forKey: "ble_uuid_\(dkId)")
         }
         central.stopScan()
         peripheral = p
         p.delegate = self
+        if isInBackground { beginBgTask() }
         updateStatus("已验证车辆广播，正在连接")
         central.connect(p, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
         guard p == peripheral else { return }
+        if isInBackground { beginBgTask() }
         updateStatus("已连接，读取钥匙服务")
         p.discoverServices([Self.serviceUUID])
     }
@@ -791,7 +852,11 @@ extension BleKeyManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         guard p == peripheral else { return }
         closePeripheral()
         updateStatus("蓝牙连接失败，等待重试")
-        scheduleReconnect(after: 2)
+        if isInBackground {
+            startScanOrPendingConnect()
+        } else {
+            scheduleReconnect(after: 2)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
@@ -799,7 +864,12 @@ extension BleKeyManager: CBCentralManagerDelegate, CBPeripheralDelegate {
         closePeripheral()
         if !stopped {
             updateStatus("连接已断开，等待车辆")
-            scheduleReconnect(after: 2)
+            // In background iOS may suspend before asyncAfter fires; restart hardware-filtered scan synchronously.
+            if isInBackground {
+                startScanOrPendingConnect()
+            } else {
+                scheduleReconnect(after: 2)
+            }
         }
     }
 

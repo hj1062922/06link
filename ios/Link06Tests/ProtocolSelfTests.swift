@@ -253,4 +253,43 @@ final class ProtocolSelfTests: XCTestCase {
         XCTAssertNil(tripNeg.fuelPer100Km)
         XCTAssertNil(tripNeg.totalFuelLiters)
     }
+
+    func testCloudExpectationReconcileAndScanUUIDMerge() {
+        let now = Date()
+        var expect = CloudExpectation(engineRunning: false, allDoorsLocked: true, preClimateActive: nil, expiresAt: now.addingTimeInterval(60))
+
+        // Stale TSP cache still says engine_running & unlocked -> keep optimistic expected state
+        var stale = VehicleStatus()
+        stale.engineStatus = "engine_running"
+        stale.hasDoorLockStatus = true
+        stale.allDoorsLocked = false
+        expect.reconcile(status: &stale, now: now)
+        XCTAssertEqual(stale.engineStatus, "engine_off")
+        XCTAssertTrue(stale.allDoorsLocked)
+        XCTAssertEqual(expect.engineRunning, false)
+        XCTAssertEqual(expect.allDoorsLocked, true)
+
+        // Once TSP reports real engine_off & locked -> clear expectations
+        var synced = VehicleStatus()
+        synced.engineStatus = "engine_off"
+        synced.hasDoorLockStatus = true
+        synced.allDoorsLocked = true
+        expect.reconcile(status: &synced, now: now.addingTimeInterval(5))
+        XCTAssertTrue(expect.isEmpty)
+
+        // Expired expectation must not override real server state
+        var expired = CloudExpectation(engineRunning: false, expiresAt: now.addingTimeInterval(-1))
+        var running = VehicleStatus()
+        running.engineStatus = "engine_running"
+        expired.reconcile(status: &running, now: now)
+        XCTAssertEqual(running.engineStatus, "engine_running")
+        XCTAssertTrue(expired.isEmpty)
+
+        // Background scan UUID merge deduplicates case-insensitively and preserves order
+        let uuids = BleKeyManager.mergeScanServiceUUIDs(
+            defaults: ["02362af7-cf3a-11e1-efde-0002a5d5c51b", "2af7"],
+            cached: ["2AF7", "  fff0 ", ""]
+        )
+        XCTAssertEqual(uuids, ["02362AF7-CF3A-11E1-EFDE-0002A5D5C51B", "2AF7", "FFF0"])
+    }
 }
